@@ -29,7 +29,7 @@ add_to_path() {
 }
 
 # Call the function to ensure SHORTCUT_DIR is in PATH
-add_to_path
+if [[ "$1" != ssh ]]; then add_to_path; fi
 
 # Function to display help
 display_help() {
@@ -42,7 +42,8 @@ display_help() {
     echo "  switch [name] - Activate the specified shortcut"
     echo "  switch add [SSH command] - Add an SSH command to the current active shortcut"
     echo "  switch remove - Remove the SSH command from the current active shortcut"
-    echo "  switch ssh [cmd] [shortcut] - Show and execute the SSH command for the current or specified shortcut"
+    echo "  switch ssh [shortcut] [-- command ...] - Connect using the saved SSH route"
+    echo "  switch ssh set-alias SHORTCUT HOST - Use a Host entry from your SSH config"
     echo "  switch ssh cmd - Show the SSH command for the current shortcut"
     echo "  switch ssh cmd [shortcut] - Show the SSH command for the specified shortcut"
     echo "  switch keygen - Remove the old host key for the current SSH command's IP address"
@@ -199,6 +200,78 @@ remove_shortcut() {
     fi
 }
 
+# Pass SSH its arguments directly. Keep stdin available for interactive SSH.
+# The stored value stays compatible with older versions: ssh <alias>.
+switch_ssh_route() {
+    python3 -I -c '
+import os, re, shlex, sys, tempfile
+from pathlib import Path
+
+config, shortcuts, action, name, *args = sys.argv[1:]
+path = Path(config)
+def require(value, error):
+    if not value:
+        sys.exit(error)
+def valid(value):
+    return re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", value)
+require(valid(name), "Choose a valid shortcut name.")
+require(not path.is_symlink() and path.is_file(), "Expected a regular SSH shortcut file.")
+data = path.read_bytes()
+lines = data.decode().splitlines(keepends=True)
+matches = [i for i, line in enumerate(lines) if line.startswith(name + ":")]
+require(len(matches) <= 1, "Duplicate SSH shortcut. Resolve the duplicate before continuing.")
+if action == "set-alias":
+    require(len(args) == 1 and valid(args[0]), "Usage: switch ssh set-alias SHORTCUT HOST")
+    require((Path(shortcuts) / name).is_file(), "Unknown shortcut.")
+    require(path.stat().st_uid == os.getuid() and path.stat().st_nlink == 1, "Unsafe shortcut file.")
+    replacement = name + ":ssh " + args[0] + "\n"
+    if matches:
+        lines[matches[0]] = replacement
+    else:
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
+        lines.append(replacement)
+    updated = "".join(lines).encode()
+    if updated == data:
+        sys.exit(0)
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".bak.", delete=False) as backup:
+        backup.write(data)
+        backup.flush()
+        os.fsync(backup.fileno())
+    require(Path(backup.name).read_bytes() == data, "Backup failed.")
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        temp = Path(f.name)
+        try:
+            f.write(updated)
+            f.flush()
+            os.fsync(f.fileno())
+            require(not path.is_symlink() and path.read_bytes() == data, "Concurrent edit. Retry.")
+            os.replace(temp, path)
+        finally:
+            if temp.exists():
+                temp.unlink()
+    print("SSH shortcut updated. Backup saved at", backup.name)
+    sys.exit(0)
+require(matches, "No SSH command for this shortcut.")
+command = lines[matches[0]].partition(":")[2].rstrip()
+try:
+    words = shlex.split(command)
+except ValueError:
+    sys.exit("Invalid SSH command quoting.")
+require(len(words) >= 2 and words[0] in ("ssh", "/usr/bin/ssh"), "Expected ssh or /usr/bin/ssh.")
+if action == "show":
+    print(command)
+    if not sys.stdin.isatty() or input("Press Enter to connect, or type anything to cancel: "):
+        sys.exit(0)
+elif action != "execute":
+    sys.exit("Unknown SSH action.")
+for i in range(1, len(words)):
+    if words[i - 1] == "-i" and words[i].startswith(("~/", "$HOME/")):
+        words[i] = str(Path.home() / words[i].split("/", 1)[1])
+os.execvp(words[0], words + args)
+' "$SSH_CONFIG_FILE" "$SHORTCUT_DIR" "$@"
+}
+
 # Function to manage SSH commands
 manage_ssh() {
     local action=$1
@@ -220,13 +293,7 @@ manage_ssh() {
             echo "SSH command removed for $shortcut_name."
             ;;
         execute)
-            ssh_command=$(grep "^$shortcut_name:" "$SSH_CONFIG_FILE" | cut -d ':' -f 2-)
-            if [[ -n "$ssh_command" ]]; then
-                echo "Executing SSH command for $shortcut_name..."
-                eval "$ssh_command"
-            else
-                echo "No SSH command found for $shortcut_name."
-            fi
+            switch_ssh_route execute "$shortcut_name"
             ;;
     esac
 }
@@ -387,40 +454,30 @@ case "$1" in
         fi
         ;;
     ssh)
-        current_shortcut=$(get_current_shortcut)
-        if [[ "$2" == "cmd" ]]; then
-            # If 'cmd' is specified, show the command and wait for confirmation
-            if [[ -z "$3" ]]; then
-                # If no shortcut is specified, use the current shortcut
-                if [[ -z "$current_shortcut" ]]; then
-                    echo "No active shortcut selected."
-                    exit 1
+        shift
+        case "${1:-}" in
+            set-alias)
+                [ "$#" -eq 3 ] || { echo "Usage: switch ssh set-alias SHORTCUT HOST" >&2; exit 2; }
+                switch_ssh_route set-alias "$2" "$3"
+                ;;
+            cmd)
+                [ "$#" -le 2 ] || exit 2
+                switch_ssh_route show "${2:-$(get_current_shortcut)}"
+                ;;
+            *)
+                if [[ "$#" -gt 0 && "$1" != -- ]]; then
+                    shortcut=$1
+                    shift
+                else
+                    shortcut=$(get_current_shortcut)
                 fi
-                ssh_command=$(grep "^$current_shortcut:" "$SSH_CONFIG_FILE" | cut -d ':' -f 2)
-                echo "SSH Command for current shortcut '$current_shortcut':"
-            else
-                # If a specific shortcut name is provided
-                ssh_command=$(grep "^$3:" "$SSH_CONFIG_FILE" | cut -d ':' -f 2)
-                if [[ -z "$ssh_command" ]]; then
-                    echo "No SSH command found for shortcut '$3'."
-                    exit 1
+                if [ "$#" -gt 0 ]; then
+                    [[ "$1" == -- && "$#" -gt 1 ]] || { echo "Use -- before a remote command." >&2; exit 2; }
+                    shift
                 fi
-                echo "SSH Command for '$3':"
-            fi
-            
-            echo "$ssh_command"
-            read -p "Press Enter to execute the command..."
-            eval "$ssh_command"  # Execute the command
-        else
-            # Existing logic for executing SSH command
-            if [[ ! -z "$2" ]]; then
-                manage_ssh execute "$2"
-            elif [[ ! -z "$current_shortcut" ]]; then
-                manage_ssh execute "$current_shortcut"
-            else
-                echo "No active or specified shortcut to SSH into."
-            fi
-        fi
+                switch_ssh_route execute "$shortcut" "$@"
+                ;;
+        esac
         ;;
     export)
         export_config "$2"

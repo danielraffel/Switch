@@ -119,6 +119,29 @@ Alternatively, when switching shortcuts execute the SSH command associated with 
 switch myShortcut ssh
 ```
 
+### Keep keys and connection options in OpenSSH
+
+With Python 3 installed, map an existing shortcut to a Host entry in
+`~/.ssh/config`. The alias stays the same when you rotate the key or change
+the proxy. Setting an alias saves a private backup next to the shortcut file.
+It leaves your active cloud account and existing host keys alone.
+
+```sh
+switch ssh set-alias myShortcut my-ssh-host
+switch ssh myShortcut -- true
+switch ssh myShortcut
+```
+
+The first login check returns the remote exit status. To test a specific key,
+also verify which fingerprint the server accepted. SSH may try more than one
+configured identity. Use a trusted SSH configuration and keep strict host key
+checking enabled.
+
+Existing `ssh -i ~/.ssh/key user@host` entries still work. The SSH route now
+passes arguments directly to OpenSSH. Replace shell pipelines, substitutions
+and wrapper commands with Host entries before upgrading. Commands after
+`--` run through the remote shell. Pass only trusted commands.
+
 ### Display SSH Command
 Show the full SSH command associated with the current or specified shortcut.
 ```
