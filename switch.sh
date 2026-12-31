@@ -9,11 +9,6 @@ CONFIG_FILE="$HOME/.switch_config"
 # Path to store SSH commands
 SSH_CONFIG_FILE="$HOME/.switch_ssh_config"
 
-# Ensure the configuration file, SSH config, and shortcut directory exist
-if [[ "$1" != ssh ]]; then
-    (umask 077; mkdir -p "$SHORTCUT_DIR" && touch "$CONFIG_FILE" "$SSH_CONFIG_FILE") || exit 1
-fi
-
 # Function to add the shortcut directory to PATH if not already present
 add_to_path() {
     if [[ ! -d "$SHORTCUT_DIR" ]]; then
@@ -28,8 +23,14 @@ add_to_path() {
     fi
 }
 
-# Call the function to ensure SHORTCUT_DIR is in PATH
-if [[ "$1" != ssh ]]; then add_to_path; fi
+# Reading, connecting and checking an archive must not initialize an account
+# or append to the user's shell profiles.
+case "${1:-}" in
+    ssh|info|help|import|export) ;;
+    *)
+        (umask 077; mkdir -p "$SHORTCUT_DIR" && touch "$CONFIG_FILE" "$SSH_CONFIG_FILE") || exit 1
+        add_to_path ;;
+esac
 
 # Function to display help
 display_help() {
@@ -313,6 +314,8 @@ manage_ssh() {
 # Function to export configuration
 export_config() {
     local filename="$1"
+    [[ -n "$filename" ]] || { echo "Supply an export filename." >&2; return 2; }
+    umask 077
     # Directly use the provided filename without altering the path
     # Check if the filename ends with .tar.gz, if not, append it.
     if [[ "$filename" != *.tar.gz ]]; then
@@ -321,8 +324,10 @@ export_config() {
     fi
 
     # Ensure the directory for the export path exists or create it
-    local export_dir=$(dirname "$filename")
-    mkdir -p "$export_dir"
+    local export_dir temp
+    export_dir=$(dirname "$filename") || return 1
+    mkdir -p "$export_dir" || return 1
+    [[ ! -d "$filename" && ! -L "$filename" ]] || return 1
 
     # Adjust the tar command to correctly reference the paths of the files to be included
     # Assuming .switch_config, .switch_ssh_config, and the directory .switch_shortcuts are located directly in the user's home directory
@@ -330,57 +335,128 @@ export_config() {
     local ssh_config_path="${SSH_CONFIG_FILE#$HOME/}"  # Removes $HOME/ prefix from SSH_CONFIG_FILE path
     local shortcuts_dir="${SHORTCUT_DIR#$HOME/}"  # Removes $HOME/ prefix from SHORTCUT_DIR path
 
-    # Create the tarball at the specified path
-    tar -czf "$filename" -C "$HOME" "$config_path" "$ssh_config_path" "$shortcuts_dir"
+    # Finish writing a private archive before replacing an earlier export.
+    temp=$(mktemp "$export_dir/.switch-export.XXXXXX") || return 1
+    if ! COPYFILE_DISABLE=1 tar -czf "$temp" -C "$HOME" "$config_path" "$ssh_config_path" "$shortcuts_dir" ||
+       ! mv "$temp" "$filename"; then
+        rm -f "$temp"
+        return 1
+    fi
     echo "Configuration and shortcuts exported to $filename"
 }
 
 # Function to import configuration including shortcuts
 import_config() {
     local import_path="$1"
-    if [[ ! -f "$import_path" ]]; then
-        echo "The specified import file does not exist: $import_path"
-        return
-    fi
+    # Stage only Switch files. A damaged archive must leave working routes
+    # in place. Shortcut scripts are executable, so import trusted files only.
+    python3 -I - "$import_path" <<'PY'
+import os, shutil, sys, tarfile, tempfile
+from pathlib import Path
 
-    echo "Backing up existing configurations..."
-    local backup_dir="$HOME/.switch_backup_$(date +%Y%m%d_%H%M%S)"
-    mkdir -p "$backup_dir"
-    if [[ -d "$SHORTCUT_DIR" ]]; then
-        mv "$SHORTCUT_DIR" "$backup_dir/" && echo "Shortcuts backed up to $backup_dir"
-    fi
-    if [[ -f "$CONFIG_FILE" ]]; then
-        mv "$CONFIG_FILE" "$backup_dir/" && echo "Config file backed up to $backup_dir"
-    fi
-    if [[ -f "$SSH_CONFIG_FILE" ]]; then
-        mv "$SSH_CONFIG_FILE" "$backup_dir/" && echo "SSH config backed up to $backup_dir"
-    fi
+os.umask(0o077)
+home = Path.home()
+folder = ".switch_shortcuts"
+configs = (".switch_config", ".switch_ssh_config")
+def require(ok):
+    if not ok:
+        raise ValueError("Unexpected Switch archive contents")
 
-    echo "Importing configurations from $import_path..."
-    if tar -xzf "$import_path" -C "$HOME"; then
-        echo "Configuration and shortcuts imported successfully."
-    else
-        echo "Error importing configurations. Please check the import file and try again."
-    fi
+def stage(dest):
+    shortcuts = dest / folder
+    shortcuts.mkdir(mode=0o700)
+    current = None
+    seen = set()
+    metadata = set()
+    with tarfile.open(sys.argv[1], "r:gz") as archive:
+        for item in archive:
+            name = item.name
+            require(name not in seen)
+            seen.add(name)
+            # macOS tar used to include AppleDouble metadata alongside each
+            # Switch file. Ignore the metadata without extracting it.
+            path = Path(name)
+            if path.name.startswith("._"):
+                require(item.isreg() and name == str(path) and len(path.name) > 2)
+                with archive.extractfile(item) as meta:
+                    require(meta.read(4) == b"\x00\x05\x16\x07")
+                metadata.add(str(path.with_name(path.name[2:])))
+                continue
+            if name == folder and item.isdir():
+                continue
+            parts = name.split("/")
+            script = len(parts) == 2 and parts[0] == folder and parts[1] not in ("", ".", "..")
+            require(name in configs or script)
+            if name == folder + "/current":
+                require(item.issym())
+                link = Path(item.linkname)
+                require(link.name not in ("", ".", "..", "current") and
+                        (item.linkname == link.name or (link.is_absolute() and link.parent.name == folder)))
+                current = link.name
+                continue
+            require(item.isreg() and item.size >= 0)
+            with archive.extractfile(item) as src, (dest / name).open("xb") as out:
+                shutil.copyfileobj(src, out)
+                require(out.tell() == item.size)
+                os.fchmod(out.fileno(), 0o700 if script else 0o600)
+    require(set(configs) <= seen and metadata <= seen - {n for n in seen if Path(n).name.startswith("._")})
+    with (dest / ".switch_config").open(encoding="utf-8") as accounts:
+        for line in accounts:
+            if line.strip():
+                name, separator, _ = line.partition(":")
+                require(separator and name != "current" and name == Path(name).name and
+                        name not in ("", ".", "..") and (shortcuts / name).is_file())
+    if current:
+        require((shortcuts / current).is_file())
+        (shortcuts / "current").symlink_to(current)
+
+def install(dest):
+    names = (*configs, folder)
+    for name in names:
+        path = home / name
+        if os.path.lexists(path):
+            require(not path.is_symlink() and (path.is_dir() if name == folder else path.is_file()))
+    backup = Path(tempfile.mkdtemp(prefix=".switch_backup_", dir=home))
+    moved, installed = [], []
+    try:
+        for name in names:
+            if (home / name).exists():
+                (home / name).rename(backup / name)
+                moved.append(name)
+            (dest / name).rename(home / name)
+            installed.append(name)
+    except BaseException:
+        print("Import failed. Previous files backed up in", backup, file=sys.stderr)
+        for name in reversed(installed):
+            (home / name).rename(dest / name)
+        for name in reversed(moved):
+            (backup / name).rename(home / name)
+        raise
+    print("Switch configuration imported. Previous files backed up in", backup)
+
+try:
+    with tempfile.TemporaryDirectory(prefix=".switch-stage-", dir=home) as tmp:
+        stage(Path(tmp))
+        install(Path(tmp))
+except (OSError, ValueError, EOFError, tarfile.TarError) as error:
+    sys.exit("Cannot import Switch archive: " + str(error))
+PY
 }
 
 # Function to display_info 
 display_info() {
-    local current_shortcut_path=$(readlink "$SHORTCUT_DIR/current")
-    local current_shortcut=""
+    local current_shortcut
+    current_shortcut=$(get_current_shortcut)
     local max_desc_length=24  # Maximum length of the description
     local max_ssh_length=20   # Maximum length of the SSH command
     local format="%-16s | %-18s | %-22s | %-24s | %-20s\n"  # Adjusted widths for columns
-
-    if [[ -n "$current_shortcut_path" && -f "$current_shortcut_path" ]]; then
-        current_shortcut=$(basename "$current_shortcut_path")
-    fi
 
     # Print the header
     printf "$format" "Shortcut" "Gmail User" "Project ID" "Description" "SSH Command"
     printf '%0.s-' {1..132}
     echo
 
+    [[ -f "$CONFIG_FILE" ]] || return 0
     while IFS=':' read -r name account project description; do
         local ssh_command=""
         if grep -q "^$name:" "$SSH_CONFIG_FILE"; then

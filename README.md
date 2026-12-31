@@ -153,17 +153,25 @@ switch ssh cmd [shortcut]
 ```
 
 ### Remove Old Host Key
-Run ssh-keygen to remove the old host key for the SSH command's IP address.
+The legacy `keygen` command removes a remembered **server** key for a direct
+address. To rotate a login key, keep the server pin, add the replacement login
+key on the server, test it, then update the Host entry. Investigate a server
+key mismatch through a trusted channel before changing any pin.
 ```
 switch keygen
 ```
 
 ### Export/Import Configuration
-Export the current configuration by giving it a name.
+Export the current configuration to a private archive. It includes account
+names and executable shortcut scripts. Keep the archive private. OpenSSH
+settings, host pins and login keys need separate backups.
 ```
 switch export /path/to/name_your_config_filename
 ```
-Import configuration from a specified file.
+Import only your own trusted exports. Python 3 stages the Switch files before
+moving the existing setup to a private backup directory. Check the active
+shortcut with `switch info` and test your login after restoring. The current
+shortcut link is relative so it also works under another home directory.
 ```
 switch import /path/to/your_config_filename
 ```

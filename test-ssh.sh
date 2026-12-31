@@ -61,4 +61,66 @@ unlink "$f"
 s ssh set-alias demo restored
 grep -qx 'demo:ssh restored' "$f" || fail missing
 test ! -e "$HOME/.switch_config" || fail "SSH changed account config"
+printf 'demo:person@example.invalid:example:Example\n' > "$HOME/.switch_config"
+s info | grep -q '^\* demo' || fail 'missing relative current marker'
+ln -sfn "$HOME/.switch_shortcuts/demo" "$HOME/.switch_shortcuts/current"
+s export "$HOME/demo" >/dev/null
+test "$(stat -f '%Lp' "$HOME/demo.tar.gz")" = 600 || fail "archive permissions"
+cp "$f" "$HOME/exported"
+printf 'demo:ssh previous\n' > "$f"
+cp "$f" "$HOME/before"
+python3 -I - "$HOME" <<'PY'
+import io, sys, tarfile
+from pathlib import Path
+home = Path(sys.argv[1])
+for test in ("path", "symlink", "missing", "duplicate", "other", "bad_link", "missing_script", "bad_meta"):
+    with tarfile.open(home / (test + ".tar.gz"), "w:gz") as tar:
+        def add(name, target=None, data=b""):
+            item = tarfile.TarInfo(name)
+            if target:
+                item.type = tarfile.SYMTYPE
+                item.linkname = target
+            item.size = len(data)
+            tar.addfile(item, io.BytesIO(data))
+        add(".switch_config", data=b"missing:account:project:demo\n" if test == "missing_script" else b"")
+        if test != "missing":
+            add(".switch_ssh_config")
+        if test == "path":
+            add(".switch_shortcuts/../other")
+        if test == "symlink":
+            add(".switch_shortcuts/demo", "/etc/hosts")
+        if test == "duplicate":
+            add(".switch_config")
+        if test == "other":
+            add(".ssh/config")
+        if test == "bad_link":
+            add(".switch_shortcuts/current", "absent")
+        if test == "bad_meta":
+            add("._.switch_config", data=b"not metadata")
+with tarfile.open(home / "demo.tar.gz", "r:gz") as original, \
+        tarfile.open(home / "legacy.tar.gz", "w:gz") as legacy:
+    for member in original:
+        path = Path(member.name)
+        extra = tarfile.TarInfo(str(path.with_name("._" + path.name)))
+        data = b"\x00\x05\x16\x07" + bytes(80)
+        extra.size = len(data)
+        legacy.addfile(extra, io.BytesIO(data))
+        legacy.addfile(member, original.extractfile(member) if member.isreg() else None)
+PY
+for test in path symlink missing duplicate other bad_link missing_script bad_meta; do
+    if s import "$HOME/$test.tar.gz" >/dev/null 2>&1; then fail "import accepted $test"; fi
+    cmp "$HOME/before" "$f" || fail "failed import changed shortcuts"
+    test -L "$HOME/.switch_shortcuts/current" || fail "failed import lost current"
+done
+test ! -e "$HOME/.ssh/config" || fail "import wrote unrelated files"
+s import "$HOME/demo.tar.gz" >/dev/null
+test "$(readlink "$HOME/.switch_shortcuts/current")" = demo || fail "restored nonportable link"
+cmp "$HOME/exported" "$f" || fail "restore"
+cmp "$HOME/before" "$HOME"/.switch_backup_*/.switch_ssh_config || fail "previous config not saved"
+s import "$HOME/legacy.tar.gz" >/dev/null
+test ! -e "$HOME/.switch_shortcuts/._demo" && test ! -e "$HOME/._.switch_config" || fail "metadata extracted"
+s info | grep -q '^\* demo' || fail 'restored current marker'
+s ssh -- true
+grep -qx '<restored>' "$HOME/called" || fail 'restored routing'
+test ! -e "$HOME/.zshrc" && test ! -e "$HOME/.bashrc" || fail 'shell profile changed'
 echo "Switch SSH checks passed"
