@@ -125,6 +125,9 @@ With Python 3 installed, map an existing shortcut to a Host entry in
 `~/.ssh/config`. The alias stays the same when you rotate the key or change
 the proxy. Setting an alias saves a private backup next to the shortcut file.
 It leaves your active cloud account and existing host keys alone.
+SSH works with absolute or relative `current` shortcut links. Keep the
+shortcut file private and owned by your user. Switch refuses symlinks and
+group or world writable SSH shortcut files.
 
 ```sh
 switch ssh set-alias myShortcut my-ssh-host

@@ -10,9 +10,9 @@ CONFIG_FILE="$HOME/.switch_config"
 SSH_CONFIG_FILE="$HOME/.switch_ssh_config"
 
 # Ensure the configuration file, SSH config, and shortcut directory exist
-mkdir -p "$SHORTCUT_DIR"
-touch "$CONFIG_FILE"
-touch "$SSH_CONFIG_FILE"
+if [[ "$1" != ssh ]]; then
+    (umask 077; mkdir -p "$SHORTCUT_DIR" && touch "$CONFIG_FILE" "$SSH_CONFIG_FILE") || exit 1
+fi
 
 # Function to add the shortcut directory to PATH if not already present
 add_to_path() {
@@ -204,7 +204,7 @@ remove_shortcut() {
 # The stored value stays compatible with older versions: ssh <alias>.
 switch_ssh_route() {
     python3 -I -c '
-import os, re, shlex, sys, tempfile
+import fcntl, os, re, shlex, stat, sys, tempfile
 from pathlib import Path
 
 config, shortcuts, action, name, *args = sys.argv[1:]
@@ -215,15 +215,25 @@ def require(value, error):
 def valid(value):
     return re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", value)
 require(valid(name), "Choose a valid shortcut name.")
-require(not path.is_symlink() and path.is_file(), "Expected a regular SSH shortcut file.")
-data = path.read_bytes()
+flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+if action == "set-alias":
+    require(len(args) == 1 and valid(args[0]), "Usage: switch ssh set-alias SHORTCUT HOST")
+    require((Path(shortcuts) / name).is_file(), "Unknown shortcut.")
+    flags |= os.O_CREAT
+try:
+    held = os.fdopen(os.open(path, flags, 0o600), "rb")
+    info = os.fstat(held.fileno())
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+            and info.st_nlink == 1 and not info.st_mode & 0o022, "Unsafe SSH shortcut file.")
+    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    require(os.path.samestat(info, path.lstat()), "Shortcut file changed. Retry.")
+    data = held.read()
+except OSError:
+    sys.exit("Cannot safely open SSH shortcuts. Check the file and try again.")
 lines = data.decode().splitlines(keepends=True)
 matches = [i for i, line in enumerate(lines) if line.startswith(name + ":")]
 require(len(matches) <= 1, "Duplicate SSH shortcut. Resolve the duplicate before continuing.")
 if action == "set-alias":
-    require(len(args) == 1 and valid(args[0]), "Usage: switch ssh set-alias SHORTCUT HOST")
-    require((Path(shortcuts) / name).is_file(), "Unknown shortcut.")
-    require(path.stat().st_uid == os.getuid() and path.stat().st_nlink == 1, "Unsafe shortcut file.")
     replacement = name + ":ssh " + args[0] + "\n"
     if matches:
         lines[matches[0]] = replacement
@@ -245,7 +255,7 @@ if action == "set-alias":
             f.write(updated)
             f.flush()
             os.fsync(f.fileno())
-            require(not path.is_symlink() and path.read_bytes() == data, "Concurrent edit. Retry.")
+            require(os.path.samestat(info, path.lstat()) and path.read_bytes() == data, "Concurrent edit. Retry.")
             os.replace(temp, path)
         finally:
             if temp.exists():
@@ -268,6 +278,8 @@ elif action != "execute":
 for i in range(1, len(words)):
     if words[i - 1] == "-i" and words[i].startswith(("~/", "$HOME/")):
         words[i] = str(Path.home() / words[i].split("/", 1)[1])
+require(not args or (args[0] and not args[0].startswith("-")), "Expected a remote command after --.")
+held.close()
 os.execvp(words[0], words + args)
 ' "$SSH_CONFIG_FILE" "$SHORTCUT_DIR" "$@"
 }
@@ -427,8 +439,9 @@ execute_shortcut() {
 
 # Function to get the current shortcut
 get_current_shortcut() {
-    local current_shortcut_path=$(readlink "$SHORTCUT_DIR/current")
-    if [[ -n "$current_shortcut_path" && -f "$current_shortcut_path" ]]; then
+    local current_shortcut_path
+    current_shortcut_path=$(readlink "$SHORTCUT_DIR/current") || return 0
+    if [[ -n "$current_shortcut_path" && -f "$SHORTCUT_DIR/current" ]]; then
         basename "$current_shortcut_path"
     else
         echo ""

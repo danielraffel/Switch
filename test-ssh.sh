@@ -34,6 +34,12 @@ s ssh demo -- printf hello
 test "$(cat "$HOME/called")" = "$(printf '<example-host>\n<printf>\n<hello>')" || fail forwarding
 s ssh
 grep -qx '<example-host>' "$HOME/called" || fail current
+# Accept a relative current link after restoring the shortcuts on another Mac.
+ln -sfn demo "$HOME/.switch_shortcuts/current"
+s ssh -- true
+grep -qx '<example-host>' "$HOME/called" || fail "relative shortcut"
+if s ssh demo -- -V; then fail "remote must start with a command"; fi
+python3 -I -c 'import os, sys; sys.exit((os.stat(sys.argv[1]).st_mode & 0o777) != 0o600)' "$f" || fail permissions
 s ssh demo -- 'echo literal; touch "$HOME/local"'
 test ! -e "$HOME/local" || fail 'local shell interpretation'
 if SSH_TEST_RC=37 s ssh demo -- true; then fail exit; else test "$?" = 37 || fail exit; fi
@@ -48,4 +54,11 @@ printf 'demo:ssh other\n' >> "$f"
 if s ssh demo; then fail duplicate; fi
 if s ssh set-alias demo host; then fail duplicate-write; fi
 test ! -e "$HOME/.zshrc" && test ! -e "$HOME/.bashrc" || fail 'profile changed'
+mv "$f" "$HOME/previous"
+ln -s "$HOME/previous" "$f"
+if s ssh set-alias demo other; then fail symlink; fi
+unlink "$f"
+s ssh set-alias demo restored
+grep -qx 'demo:ssh restored' "$f" || fail missing
+test ! -e "$HOME/.switch_config" || fail "SSH changed account config"
 echo "Switch SSH checks passed"
