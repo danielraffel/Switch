@@ -47,6 +47,7 @@ Switch · Google Cloud profiles and SSH
   switch auth NAME [NAME ...]     Check just these profiles
   switch auth --check             Check only, without opening a browser
   switch auth --safari [NAME]     Pick a Safari window by profile before sign-in
+  switch auth --safari-window NAME  Open a local profile window without signing in
   switch auth --manual NAME       Open the link yourself in the right Safari profile
   switch auth --force NAME        Request a fresh sign-in for a named profile
   switch fleet --help             Manage SSH keys with the optional switch-fleet tool
@@ -87,6 +88,7 @@ parser.add_argument("profiles", nargs="*", metavar="NAME", help="defaults to all
 mode = parser.add_mutually_exclusive_group()
 mode.add_argument("--check", action="store_true", help="report only, never open a browser")
 mode.add_argument("--force", action="store_true", help="fresh sign-in for named profiles, even if valid")
+mode.add_argument("--safari-window", action="store_true", help="open a local Safari profile for one name without Google sign-in")
 parser.add_argument("--safari", action="store_true", help="pick a matching Safari profile window before login (macOS)")
 parser.add_argument("--manual", action="store_true", help="open the Google link in your chosen browser profile yourself")
 args = parser.parse_args()
@@ -94,10 +96,18 @@ if args.force and not args.profiles:
     parser.error("name the profile(s) to refresh with --force")
 if args.manual and args.check:
     parser.error("--manual applies only to sign-in")
+remote = bool(os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"))
+if args.safari_window:
+    if len(args.profiles) != 1 or args.manual or args.safari:
+        parser.error("use --safari-window on its own with one saved profile")
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        parser.error("choose a window in an interactive terminal")
+if remote and (args.safari_window or (args.safari and not args.check)):
+    parser.error("choose the Safari profile on your local Mac, then use --manual over SSH")
 cli = shutil.which("gcloud")
-if not cli:
+if not args.safari_window and not cli:
     parser.error("install the Google Cloud CLI and put gcloud on PATH")
-if any(os.environ.get("CLOUDSDK_AUTH_" + key) for key in (
+if not args.safari_window and any(os.environ.get("CLOUDSDK_AUTH_" + key) for key in (
         "ACCESS_TOKEN", "ACCESS_TOKEN_FILE", "CREDENTIAL_FILE_OVERRIDE", "IMPERSONATE_SERVICE_ACCOUNT")):
     parser.error("run without Google credential overrides to check individual accounts")
 
@@ -304,6 +314,13 @@ def pick_window(email, labels):
         return "m"
 
 def main():
+    if args.safari_window:
+        email, names = next(iter(accounts.values()))
+        print(f"Local Safari window    {names[0]}  ·  {email}", flush=True)
+        if pick_window(email, names) == "opened":
+            return 0
+        print("No window selected. Google sign-in has not started.")
+        return 1
     print("Google sign-in    Your active account and project will stay selected.", flush=True)
     available = stored()
     hints = None
@@ -338,13 +355,18 @@ def main():
                     continue
                 if choice == "q":
                     break
-            print("Check the Safari profile for this email, then return to Terminal.")
+            print("Check your local Safari profile for this email, then return to Terminal." if remote else
+                  "Check the Safari profile for this email, then return to Terminal.")
             if args.manual:
                 print("Paste the link from gcloud into your chosen window and complete the flow here.")
             else:
                 print("Google will open in your default browser. Use --manual if links open elsewhere.")
             while True:
-                answer = input("Press Return or y when ready   [p Safari profiles · s skip · q stop]  ").strip().lower()
+                choices = "s skip · q stop" if remote else "p Safari profiles · s skip · q stop"
+                answer = input(f"Press Return or y when ready   [{choices}]  ").strip().lower()
+                if answer == "p" and remote:
+                    print("Choose your local Safari window on the computer in front of you.")
+                    continue
                 if answer == "p":
                     answer = pick_window(email, names)
                 if answer in ("", "y", "yes", "s", "skip", "q", "quit"):
@@ -378,12 +400,13 @@ PY
 prompt_for_input() {
     local input_var=$1
     local prompt_message=$2
+    local confirmation
 
     while true; do
         echo "$prompt_message"
-        read "$input_var"
+        IFS= read -r "${input_var?}" || return 1
         echo "You entered: ${!input_var}"
-        read -p "Is this correct? (yes/no): " confirmation
+        read -r -p "Is this correct? (yes/no): " confirmation || return 1
         case $confirmation in
             [Yy]* ) break;;  # Accepts y, Y, yes, Yes, etc.
             [Nn]* ) echo "Please enter the correct information.";;
@@ -395,6 +418,7 @@ prompt_for_input() {
 # Function to create a new shortcut
 create_shortcut() {
     local shortcut_name=$1
+    local account="" project="" description=""
 
     # Check for empty shortcut name
     if [[ -z "$shortcut_name" ]]; then
@@ -409,19 +433,21 @@ create_shortcut() {
     fi
 
     # Request gCloud account and project
-    prompt_for_input account "Enter the gCloud account (eg gmail address): "
-    prompt_for_input project "Enter the gCloud project ID: "
+    prompt_for_input account "Enter the gCloud account (eg gmail address): " || return 1
+    prompt_for_input project "Enter the gCloud project ID: " || return 1
     
     # Request description of what will be running on the infra
-    prompt_for_input description "Enter a description for this setup: "
+    prompt_for_input description "Enter a description for this setup: " || return 1
 
     # Create the shortcut script
     local script_path="$SHORTCUT_DIR/$shortcut_name"
-    echo "#!/bin/bash" > "$script_path"
-    echo "gcloud config set account $account" >> "$script_path"
-    echo "gcloud config set project $project" >> "$script_path"
-    echo "gcloud config get-value account" >> "$script_path"
-    echo "gcloud config get-value project" >> "$script_path"
+    {
+        echo "#!/bin/bash"
+        printf 'gcloud config set account %q\n' "$account"
+        printf 'gcloud config set project %q\n' "$project"
+        echo "gcloud config get-value account"
+        echo "gcloud config get-value project"
+    } > "$script_path" || return 1
     chmod +x "$script_path"
 
     # Save the configuration details
@@ -433,6 +459,7 @@ create_shortcut() {
 # Function to update an existing shortcut with the option to change the shortcut name
 update_shortcut() {
     local shortcut_name=$1
+    local new_description=""
 
     # Check for empty shortcut name
     if [[ -z "$shortcut_name" ]]; then
@@ -447,14 +474,14 @@ update_shortcut() {
     fi
 
     echo "Do you want to update the shortcut name from '$shortcut_name'? (yes/no)"
-    read update_name_confirm
+    read -r update_name_confirm || return 1
     if [[ "$update_name_confirm" =~ ^[Yy] ]]; then
         while true; do
             echo "What name do you want to update the shortcut to:"
-            read new_shortcut_name
+            read -r new_shortcut_name || return 1
             echo "You entered: $new_shortcut_name"
             echo "Is this correct? (yes/no)"
-            read confirm_new_name
+            read -r confirm_new_name || return 1
             if [[ "$confirm_new_name" =~ ^[Yy] ]]; then
                 if grep -q "^$new_shortcut_name:" "$CONFIG_FILE"; then
                     echo "A shortcut with the name '$new_shortcut_name' already exists. Please choose a different name."
@@ -488,7 +515,7 @@ update_shortcut() {
     # Optional: Prompt for updating account and project if needed
 
     # Request new description
-    prompt_for_input new_description "Enter a new description for this setup: "
+    prompt_for_input new_description "Enter a new description for this setup: " || return 1
     # Update the configuration file with new details
     sed -i '' "s/^$shortcut_name:.*/$shortcut_name:$current_account:$current_project:$new_description/" "$CONFIG_FILE"
 
@@ -508,7 +535,7 @@ remove_shortcut() {
 
     # Confirm removal
     echo "Are you sure you want to remove shortcut '$shortcut_name'? (yes/no)"
-    read confirmation
+    read -r confirmation || return 1
     if [[ "$confirmation" != "yes" ]]; then
         echo "Removal cancelled."
         return
@@ -527,7 +554,8 @@ remove_shortcut() {
 # Pass SSH its arguments directly. Keep stdin available for interactive SSH.
 # The stored value stays compatible with older versions: ssh <alias>.
 switch_ssh_route() {
-    python3 -I -c '
+    local program
+    IFS= read -r -d '' program <<'PY' || :
 import fcntl, os, re, shlex, stat, sys, tempfile
 from pathlib import Path
 
@@ -605,7 +633,8 @@ for i in range(1, len(words)):
 require(not args or (args[0] and not args[0].startswith("-")), "Expected a remote command after --.")
 held.close()
 os.execvp(words[0], words + args)
-' "$SSH_CONFIG_FILE" "$SHORTCUT_DIR" "$@"
+PY
+    python3 -I -c "$program" "$SSH_CONFIG_FILE" "$SHORTCUT_DIR" "$@"
 }
 
 # Function to manage SSH commands
@@ -654,9 +683,9 @@ export_config() {
 
     # Adjust the tar command to correctly reference the paths of the files to be included
     # Assuming .switch_config, .switch_ssh_config, and the directory .switch_shortcuts are located directly in the user's home directory
-    local config_path="${CONFIG_FILE#$HOME/}"  # Removes $HOME/ prefix from CONFIG_FILE path
-    local ssh_config_path="${SSH_CONFIG_FILE#$HOME/}"  # Removes $HOME/ prefix from SSH_CONFIG_FILE path
-    local shortcuts_dir="${SHORTCUT_DIR#$HOME/}"  # Removes $HOME/ prefix from SHORTCUT_DIR path
+    local config_path="${CONFIG_FILE#"$HOME"/}"
+    local ssh_config_path="${SSH_CONFIG_FILE#"$HOME"/}"
+    local shortcuts_dir="${SHORTCUT_DIR#"$HOME"/}"
 
     # Finish writing a private archive before replacing an earlier export.
     temp=$(mktemp "$export_dir/.switch-export.XXXXXX") || return 1
@@ -766,16 +795,18 @@ except (OSError, ValueError, EOFError, tarfile.TarError) as error:
 PY
 }
 
-# Function to display_info 
+print_switch_profile_row() {
+    printf '%-16s | %-18s | %-22s | %-24s | %-20s\n' "$@"
+}
+
 display_info() {
     local current_shortcut
     current_shortcut=$(get_current_shortcut)
     local max_desc_length=24  # Maximum length of the description
     local max_ssh_length=20   # Maximum length of the SSH command
-    local format="%-16s | %-18s | %-22s | %-24s | %-20s\n"  # Adjusted widths for columns
 
     # Print the header
-    printf "$format" "Shortcut" "Gmail User" "Project ID" "Description" "SSH Command"
+    print_switch_profile_row "Shortcut" "Gmail User" "Project ID" "Description" "SSH Command"
     printf '%0.s-' {1..132}
     echo
 
@@ -805,7 +836,7 @@ display_info() {
         fi
         
         # Print the formatted line
-        printf "$format" "$indicator$name" "$account" "$project" "$description" "$ssh_command"
+        print_switch_profile_row "$indicator$name" "$account" "$project" "$description" "$ssh_command"
     done < "$CONFIG_FILE"
 }
 
@@ -832,8 +863,9 @@ execute_shortcut() {
         ln -sfn "$SHORTCUT_DIR/$shortcut_name" "$SHORTCUT_DIR/current" || return 1
 
         # Extract and print the description
-        local description=$(grep "^$shortcut_name:" "$CONFIG_FILE" | cut -d ':' -f 4)
-        if [[ ! -z "$description" ]]; then
+        local description
+        description=$(grep "^$shortcut_name:" "$CONFIG_FILE" | cut -d ':' -f 4-)
+        if [[ -n "$description" ]]; then
             echo "Your setup is: $description"
         fi
     else

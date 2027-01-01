@@ -103,7 +103,7 @@ class Auth(unittest.TestCase):
                     self.assertRaises(ValueError):
                 helper["safari_menu"]("selected")
 
-    def test_selection_and_gcloud_have_separate_confirmations(self):
+    def picker_fixture(self):
         fixture = self.home / "fixture.sh"
         stub = """
 def safari_menu(selected=None):
@@ -117,7 +117,35 @@ def safari_menu(selected=None):
         end = source.index("def suggest(", start)
         fixture.write_text(source[:start] + stub + "\n" + source[end:])
         self.assertNotIn('["/usr/bin/swift",', fixture.read_text())
-        with mock.patch.dict(globals(), SWITCH=fixture):
+        return fixture
+
+    def test_window_only_accepts_one_saved_profile_without_google_access(self):
+        before = self.config.read_bytes()
+        with mock.patch.dict(globals(), SWITCH=self.picker_fixture()):
+            for args in ([], ["a", "b"], ["--check", "a"], ["--force", "a"],
+                         ["--manual", "b"], ["--safari", "b"], ["unknown"]):
+                self.assertEqual(self.run_cli("--safari-window", *args).returncode, 2)
+            self.assertEqual(self.run_cli("--safari-window", "a", data=b"1\n").returncode, 2)
+            self.interactive(["--safari-window", "a"],
+                             [(b"ready@", b"2", 0, b"number or l list")], 0, b"Opened Safari profile")
+            self.interactive(["--safari-window", "b"],
+                             [(b"stale@", b"q", 0, b"Return to open suggestion")], 1, b"No window selected")
+            self.interactive(["--safari-window", "b"],
+                             [(b"stale@", b"", 0, b"Return to open suggestion")], 0, b"Opened Safari profile")
+        self.assertEqual((self.home / "calls").read_text().splitlines(), ["picked Other", "picked stale | Portal"])
+        self.assertEqual(self.config.read_bytes(), before)
+
+    def test_remote_manual_login_never_opens_a_remote_safari_window(self):
+        self.env["SSH_CONNECTION"] = "remote session"
+        with mock.patch.dict(globals(), SWITCH=self.picker_fixture()):
+            self.assertEqual(self.run_cli("--safari-window", "b").returncode, 2)
+            self.interactive(["--manual", "b"],
+                             [(b"stale@", b"p", 0), (b"local Safari", b"y", 0)], 0)
+        self.assertNotIn("picked", (self.home / "calls").read_text())
+        self.assertIn("--no-launch-browser", self.logins()[0])
+
+    def test_selection_and_gcloud_have_separate_confirmations(self):
+        with mock.patch.dict(globals(), SWITCH=self.picker_fixture()):
             self.assertEqual(self.run_cli("--safari", "--check", "b").returncode, 1)
             self.assertNotIn("picked", (self.home / "calls").read_text())
             self.interactive(["--safari", "--manual", "b"],
@@ -138,7 +166,34 @@ def safari_menu(selected=None):
         return [line for line in (self.home / "calls").read_text().splitlines()
                 if line.startswith("auth login ")]
 
-    def interactive(self, args, steps, status):
+    def test_interrupted_create_does_not_write_an_account_or_shortcut(self):
+        before = self.config.read_bytes()
+        for answers in (b"", b"ready@example.invalid\ny\n", b"ready@example.invalid\ny\none\ny\nDesc\n"):
+            result = subprocess.run(["/bin/bash", SWITCH, "create", "project"], env=self.env,
+                                    input=answers, capture_output=True, timeout=5)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(self.config.read_bytes(), before)
+            self.assertFalse((self.home / ".switch_shortcuts/project").exists())
+
+    def test_completed_create_and_interrupted_description_update(self):
+        result = subprocess.run(["/bin/bash", SWITCH, "create", "project"], env=self.env,
+                                input=b"person+work@example.invalid\ny\none-demo\ny\nWork: Cloud\ny\n",
+                                capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 0)
+        command = self.home / ".switch_shortcuts/project"
+        self.assertEqual(command.read_text().splitlines()[1:3], [
+            "gcloud config set account person+work@example.invalid",
+            "gcloud config set project one-demo"])
+        self.assertEqual(self.config.read_text().splitlines()[-1],
+                         "project:person+work@example.invalid:one-demo:Work: Cloud")
+        before = self.config.read_bytes()
+        for answers in (b"", b"y\n", b"n\n", b"n\nReplace\n"):
+            result = subprocess.run(["/bin/bash", SWITCH, "update", "project"], env=self.env,
+                                    input=answers, capture_output=True, timeout=5)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(self.config.read_bytes(), before)
+
+    def interactive(self, args, steps, status, finish=b"Summary"):
         master, slave = pty.openpty()
         self.addCleanup(os.close, master)
         process = subprocess.Popen(["bash", SWITCH, "auth", *args], stdin=slave, stdout=slave,
@@ -167,7 +222,7 @@ def safari_menu(selected=None):
                     self.assertIn(b"Safari", shown)
                 self.assertEqual(len(self.logins()), count)
                 os.write(master, response + b"\n")
-            wait_for(b"Summary")
+            wait_for(finish)
             self.assertEqual(process.wait(timeout=7), status)
         finally:
             if process.poll() is None:

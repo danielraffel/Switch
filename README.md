@@ -95,6 +95,7 @@ own prompt. Press `s` to skip or `q` to stop. Rerunning skips working logins.
 | `switch auth work studio` | Check just these saved shortcuts. |
 | `switch auth --safari --check` | Preview matching Safari profiles without opening a window or starting a login. |
 | `switch auth --safari` | Choose a Safari profile before each login. |
+| `switch auth --safari-window work` | Pick a local Safari window for a saved account, even if it is already signed in here. No Google request. |
 | `switch auth --safari --manual work` | Choose a window and paste the Google link into it yourself. |
 | `switch auth --manual` | Show the Google CLI link so you can open it in the correct browser profile yourself. Complete the flow in the same terminal. |
 | `switch auth --force work` | Request a fresh login even when the named account is still valid. |
@@ -104,7 +105,8 @@ so your active account, project and current shortcut stay selected.
 Protect browser links and authorization codes. A successful check verifies
 the Google login. Verify project permissions and SSH access separately.
 Exit codes are 0 for all ready, 1 for incomplete and 2 for invalid input or
-missing tools. These commands require Python 3 and the Google Cloud CLI.
+missing tools. These commands require Python 3. Google sign-in and status
+checks also require the Google Cloud CLI.
 
 #### Choosing a Safari profile
 
@@ -123,6 +125,13 @@ picker never asks for permission or saves profile names. The default browser
 and website rules still decide where external links open. If they send
 Google to a different window, use `--safari --manual` to control exactly
 where you open the link. Finish any code prompt in the same terminal.
+
+For a login on a second computer, run `switch auth --safari-window work`
+on the Mac in front of you. Check the suggested email before choosing
+a window. Then run `switch auth --manual work` on the second computer
+over SSH. Check that both emails match. Open the link in your chosen
+window and enter any code only in that SSH session. The second computer
+stores its own Google login. The window picker stays local.
 
 ### Create a new shortcut
 This will allow you to create a custom shortcut associated with a Google Cloud account/project you want to switch to at the command line.
