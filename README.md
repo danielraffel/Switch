@@ -84,15 +84,18 @@ sign-in. A network error produces an unverified result and no automatic
 browser launch.
 
 For each stale or signed-out account, Switch shows the shortcut and email.
-Bring the matching Safari profile to the front. Return to Terminal and
-press Return or type `y`. Switch checks the account again when Google
-finishes. The next browser login waits for another confirmation. Type `s`
-to skip or `q` to stop. Rerunning skips accounts that already work.
+Press `p` to pick a Safari profile or switch windows yourself. When the right
+window is in front, go back to Terminal and press Return or type `y`.
+Switch checks the email again after Google finishes. Each account gets its
+own prompt. Press `s` to skip or `q` to stop. Rerunning skips working logins.
 
 | Command | What it does |
 | --- | --- |
 | `switch auth --check` | Report only. No browser opens. |
 | `switch auth work studio` | Check just these saved shortcuts. |
+| `switch auth --safari --check` | Preview matching Safari profiles without opening a window or starting a login. |
+| `switch auth --safari` | Choose a Safari profile before each login. |
+| `switch auth --safari --manual work` | Choose a window and paste the Google link into it yourself. |
 | `switch auth --manual` | Show the Google CLI link so you can open it in the correct browser profile yourself. Complete the flow in the same terminal. |
 | `switch auth --force work` | Request a fresh login even when the named account is still valid. |
 
@@ -102,6 +105,24 @@ Protect browser links and authorization codes. A successful check verifies
 the Google login. Verify project permissions and SSH access separately.
 Exit codes are 0 for all ready, 1 for incomplete and 2 for invalid input or
 missing tools. These commands require Python 3 and the Google Cloud CLI.
+
+#### Choosing a Safari profile
+
+Open Safari first. The picker reads Safari’s **File → New Window** menu.
+It looks for a whole email address, then the part before the @, then a
+shortcut name. A unique match is a suggestion. Check it before pressing
+Return to open a window. Press `l` for the full list, enter a number, or
+press `m` to choose a window yourself. An ambiguous match gets no default.
+Switch checks that the new window shows the chosen profile and waits for
+your go-ahead before starting Google sign-in.
+
+This optional feature uses Swift from the Apple Command Line Tools, English
+menu labels, and macOS Accessibility access for the terminal running Switch.
+If that access is unavailable, you can still pick a window yourself. The
+picker never asks for permission or saves profile names. The default browser
+and website rules still decide where external links open. If they send
+Google to a different window, use `--safari --manual` to control exactly
+where you open the link. Finish any code prompt in the same terminal.
 
 ### Create a new shortcut
 This will allow you to create a custom shortcut associated with a Google Cloud account/project you want to switch to at the command line.

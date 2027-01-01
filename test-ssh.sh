@@ -80,6 +80,14 @@ mv "$HOME/selected" "$HOME/previous-selection"
 s ssh demo
 test ! -e "$HOME/selected" || fail 'direct connection activated a profile'
 grep -qx '<restored>' "$HOME/called" || fail 'direct form changed SSH alias'
+printf '#!/bin/bash\nfalse\necho wrong\n' > "$HOME/.switch_shortcuts/broken"
+chmod 700 "$HOME/.switch_shortcuts/broken"
+printf 'broken:ssh unexpected\n' >> "$f"
+if PATH="$PATH:$HOME/.switch_shortcuts" s broken ssh; then fail "failed selection continued"; fi
+test "$(readlink "$HOME/.switch_shortcuts/current")" = "$HOME/.switch_shortcuts/demo" || fail "current changed"
+grep -qx '<restored>' "$HOME/called" || fail "connected after a failed selection"
+sed -i '' '/^broken:/d' "$f"
+unlink "$HOME/.switch_shortcuts/broken"
 cp "$root/switch.sh" "$HOME/bin/switch"
 chmod 700 "$HOME/bin/switch"
 if "$HOME/bin/switch" fleet --help 2>/dev/null; then fail 'missing companion accepted'; fi

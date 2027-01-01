@@ -1,4 +1,7 @@
 """Exercise Switch with a fake gcloud and an isolated home. No Google access."""
+import contextlib
+import io
+import json
 import os
 from pathlib import Path
 import pty
@@ -7,6 +10,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 SWITCH = Path(__file__).with_name("switch.sh")
 FAKE = r'''#!/bin/bash
@@ -48,6 +52,84 @@ class Auth(unittest.TestCase):
         cli.chmod(0o700)
         self.env = {"HOME": tmp.name, "PATH": tmp.name + ":" + os.environ["PATH"]}
 
+    def safari(self):
+        # Isolate the embedded helper. No real Apple events, Safari or accounts.
+        program = SWITCH.read_text().split("<<'PY'", 1)[1].split("\nPY\n", 1)[0]
+        helpers = program[program.index("SAFARI_HELPER ="):program.index("def main():")]
+        import re
+        scope = dict(os=os, sys=mock.Mock(platform="darwin"), subprocess=subprocess,
+                     Path=Path, json=json, re=re)
+        exec(compile(helpers, "picker", "exec"), scope)
+        return scope
+
+    def test_suggestions_are_whole_fields_and_ambiguity_stops(self):
+        suggest = self.safari()["suggest"]
+        email = "test.user@example.invalid"
+        names = ["test.user | Demo", "test.user2", "Other (Test.User@Example.Invalid)"]
+        self.assertEqual(suggest(names, email, ["work"]), names[2])
+        self.assertEqual(suggest(names[:2], email, ["work"]), names[0])
+        self.assertIsNone(suggest(names[1:2], email, ["work"]))
+        self.assertIsNone(suggest([names[0], "TEST.USER | work"], email, ["work"]))
+        self.assertEqual(suggest(["work", "personal"], email, ["work"]), "work")
+        self.assertIsNone(suggest(["work", "personal"], email, ["work", "personal"]))
+
+    def test_picker_confirm_number_manual_skip_stop(self):
+        for answers, expected in [([""], "user | A"), (["l", "0", "2"], "B"),
+                                  (["m"], "m"), (["q"], "q"), (["s"], "s")]:
+            helper = self.safari()
+            menu = mock.Mock(return_value=["user | A", "B"])
+            helper["safari_menu"] = menu
+            with mock.patch("builtins.input", side_effect=answers), contextlib.redirect_stdout(io.StringIO()):
+                result = helper["pick_window"]("user@example.invalid", ["site"])
+            if expected in ("m", "q", "s"):
+                self.assertEqual(result, expected)
+                menu.assert_called_once_with()
+            else:
+                self.assertEqual(result, "opened")
+                self.assertEqual(menu.call_args_list, [mock.call(), mock.call(expected)])
+
+    def test_no_implicit_choice_or_untrusted_terminal_text(self):
+        helper = self.safari()
+        for output in ([], ["same", "same"], ["bad\x1b[2J"], ["x\ny"], [None]):
+            with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout=json.dumps(output))), \
+                    self.assertRaises(ValueError):
+                helper["safari_menu"]()
+        with mock.patch.dict(os.environ, SWITCH_CHOSEN_WINDOW="inherited"), \
+                mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout=b'["user"]')) as run:
+            self.assertEqual(helper["safari_menu"](), ["user"])
+            self.assertNotIn("SWITCH_CHOSEN_WINDOW", run.call_args.kwargs["env"])
+        for status in (11, 12, 13, 14, 15):
+            with mock.patch("subprocess.run", return_value=mock.Mock(returncode=status)), \
+                    self.assertRaises(ValueError):
+                helper["safari_menu"]("selected")
+
+    def test_selection_and_gcloud_have_separate_confirmations(self):
+        fixture = self.home / "fixture.sh"
+        stub = """
+def safari_menu(selected=None):
+    if selected is None:
+        return ["stale | Portal", "Other"]
+    with open(Path.home() / "calls", "a") as f:
+        print("picked", selected, file=f)
+"""
+        source = SWITCH.read_text()
+        start = source.index("def safari_menu(selected=None):")
+        end = source.index("def suggest(", start)
+        fixture.write_text(source[:start] + stub + "\n" + source[end:])
+        self.assertNotIn('["/usr/bin/swift",', fixture.read_text())
+        with mock.patch.dict(globals(), SWITCH=fixture):
+            self.assertEqual(self.run_cli("--safari", "--check", "b").returncode, 1)
+            self.assertNotIn("picked", (self.home / "calls").read_text())
+            self.interactive(["--safari", "--manual", "b"],
+                             [(b"stale@", b"", 0, b"Return to open suggestion"),
+                              (b"Opened Safari profile", b"", 0)], 0)
+            self.assertIn("picked stale | Portal", (self.home / "calls").read_text())
+            self.assertIn("--no-launch-browser", self.logins()[0])
+            self.interactive(["c"], [(b"new@", b"p", 1),
+                                     (b"Other", b"2", 1, b"number or l list"),
+                                     (b"Opened Safari profile", b"q", 1)], 1)
+            self.assertEqual(len(self.logins()), 1)
+
     def run_cli(self, *args, data=b""):
         return subprocess.run(["bash", SWITCH, "auth", *args], env=self.env,
                               input=data, capture_output=True, timeout=12)
@@ -78,10 +160,11 @@ class Auth(unittest.TestCase):
                 seen, output = output.split(needle, 1)
                 self.assertNotIn(b"private-marker", seen)
                 return seen
-            for address, response, count in steps:
-                shown = wait_for(b"when ready")
+            for address, response, count, *mark in steps:
+                shown = wait_for(mark[0] if mark else b"when ready")
                 self.assertIn(address, shown)
-                self.assertIn(b"Safari", shown)
+                if not mark:
+                    self.assertIn(b"Safari", shown)
                 self.assertEqual(len(self.logins()), count)
                 os.write(master, response + b"\n")
             wait_for(b"Summary")

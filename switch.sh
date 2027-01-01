@@ -46,6 +46,7 @@ Switch · Google Cloud profiles and SSH
   switch auth                     Check all logins and pause before each sign-in
   switch auth NAME [NAME ...]     Check just these profiles
   switch auth --check             Check only, without opening a browser
+  switch auth --safari [NAME]     Pick a Safari window by profile before sign-in
   switch auth --manual NAME       Open the link yourself in the right Safari profile
   switch auth --force NAME        Request a fresh sign-in for a named profile
   switch fleet --help             Manage SSH keys with the optional switch-fleet tool
@@ -69,8 +70,10 @@ HELP
 
 # Pass the program via -c so gcloud and the ready prompt keep the terminal.
 auth_profiles() {
-    python3 -I -c "$(cat <<'PY'
+    local program
+    IFS= read -r -d '' program <<'PY' || :
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -84,6 +87,7 @@ parser.add_argument("profiles", nargs="*", metavar="NAME", help="defaults to all
 mode = parser.add_mutually_exclusive_group()
 mode.add_argument("--check", action="store_true", help="report only, never open a browser")
 mode.add_argument("--force", action="store_true", help="fresh sign-in for named profiles, even if valid")
+parser.add_argument("--safari", action="store_true", help="pick a matching Safari profile window before login (macOS)")
 parser.add_argument("--manual", action="store_true", help="open the Google link in your chosen browser profile yourself")
 args = parser.parse_args()
 if args.force and not args.profiles:
@@ -130,7 +134,7 @@ env = dict(os.environ, CLOUDSDK_CORE_DISABLE_FILE_LOGGING="true", CLOUDSDK_CORE_
 def stored():
     try:
         result = subprocess.run([cli, "auth", "list", "--format=value(account)", "--quiet"],
-                                env=env, capture_output=True, stdin=subprocess.DEVNULL, timeout=35, check=True)
+                                env=env, capture_output=True, stdin=subprocess.DEVNULL, timeout=75, check=True)
         return set(result.stdout.decode().casefold().splitlines())
     except (OSError, subprocess.SubprocessError, UnicodeError):
         return None
@@ -145,7 +149,7 @@ def state(email, available):
     try:
         probe = subprocess.run([cli, "auth", "print-access-token", "--account=" + email, "--quiet"],
                                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                               stderr=subprocess.PIPE, timeout=35)
+                               stderr=subprocess.PIPE, timeout=75)
     except (OSError, subprocess.SubprocessError):
         return "unverified"
     if probe.returncode == 0:
@@ -156,31 +160,193 @@ def state(email, available):
         return "stale"
     return "unverified"
 
+# Select from Safari's own menu. Never read browsing data or send a login URL
+# to a script. A thin native helper verifies that the selection made a NEW
+# profile window. The Google CLI remains responsible for the entire login.
+SAFARI_HELPER = r"""
+import AppKit
+import ApplicationServices
+
+func attribute<T>(_ item: AXUIElement, _ name: String) -> T? {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(item, name as CFString, &value) == .success else { return nil }
+    return value as? T
+}
+func children(_ item: AXUIElement) -> [AXUIElement] { attribute(item, kAXChildrenAttribute) ?? [] }
+func title(_ item: AXUIElement) -> String { attribute(item, kAXTitleAttribute) ?? "" }
+func unique(_ items: [AXUIElement]) -> AXUIElement {
+    guard items.count == 1 else { exit(13) }
+    return items[0]
+}
+func desktopAvailable() -> Bool {
+    guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+    return session[kCGSessionOnConsoleKey as String] as? Bool == true
+        && session["CGSSessionScreenIsLocked"] as? Bool != true
+}
+guard desktopAvailable() else { exit(15) }
+let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Safari")
+guard apps.count == 1, let safari = apps.first else { exit(11) }
+guard AXIsProcessTrusted() else { exit(12) }
+let app = AXUIElementCreateApplication(safari.processIdentifier)
+AXUIElementSetMessagingTimeout(app, 2)
+guard let menu: AXUIElement = attribute(app, kAXMenuBarAttribute) else { exit(13) }
+let file = unique(children(menu).filter { title($0) == "File" })
+let submenu = unique(children(file).flatMap(children).filter { title($0) == "New Window" })
+var options: [String: AXUIElement] = [:]
+for item in children(submenu).flatMap(children) {
+    let label = title(item)
+    guard label.hasPrefix("New "), label.hasSuffix(" Window"), label.count > 11 else { continue }
+    let name = String(label.dropFirst(4).dropLast(7))
+    guard options[name] == nil, !name.isEmpty else { exit(13) }
+    options[name] = item
+}
+guard !options.isEmpty else { exit(13) }
+if let selected = ProcessInfo.processInfo.environment["SWITCH_CHOSEN_WINDOW"] {
+    guard let item = options[selected], attribute(item, kAXEnabledAttribute) == true,
+          let before: [AXUIElement] = attribute(app, kAXWindowsAttribute) else { exit(13) }
+    guard desktopAvailable(), before.allSatisfy({ attribute($0, kAXRoleAttribute) == "AXWindow" })
+        else { exit(15) }
+    guard AXUIElementPerformAction(item, kAXPressAction as CFString) == .success else { exit(14) }
+    for _ in 0..<50 {
+        Thread.sleep(forTimeInterval: 0.1)
+        guard desktopAvailable() else { exit(15) }
+        if let focused: AXUIElement = attribute(app, kAXFocusedWindowAttribute),
+           let windows: [AXUIElement] = attribute(app, kAXWindowsAttribute),
+           windows.count == before.count + 1,
+           !before.contains(where: { CFEqual($0, focused) }),
+           windows.contains(where: { CFEqual($0, focused) }),
+           (title(focused).hasPrefix(selected + " — ") || title(focused).hasSuffix(" — " + selected)) {
+            print("opened")
+            exit(0)
+        }
+    }
+    exit(14)
+}
+let data = try JSONSerialization.data(withJSONObject: options.keys.sorted())
+FileHandle.standardOutput.write(data)
+"""
+
+def safari_menu(selected=None):
+    if sys.platform != "darwin":
+        raise ValueError("Safari window selection requires macOS.")
+    env = {"HOME": str(Path.home()), "PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"}
+    if selected is not None:
+        env["SWITCH_CHOSEN_WINDOW"] = selected
+    try:
+        subprocess.run(["/usr/bin/xcode-select", "-p"], env=env, timeout=4, check=True,
+                       stdin=subprocess.DEVNULL, capture_output=True)
+        result = subprocess.run(["/usr/bin/swift", "-"], input=SAFARI_HELPER.encode(),
+                                capture_output=True, env=env, timeout=25)
+    except (OSError, subprocess.SubprocessError):
+        raise ValueError("Safari selection requires working Apple Command Line Tools.")
+    if result.returncode:
+        reason = {11: "Open Safari first.", 12: "This terminal lacks Accessibility access.",
+                  13: "Could not read a unique Safari File → New Window menu in English.",
+                  14: "Could not confirm the new Safari profile window. Check Safari.",
+                  15: "Safari needs an unlocked local desktop."}
+        raise ValueError(reason.get(result.returncode, "Safari window selection is unavailable."))
+    if selected is not None:
+        if result.stdout.strip() != b"opened":
+            raise ValueError("Could not verify the selected Safari window.")
+        return
+    try:
+        names = json.loads(result.stdout)
+    except ValueError:
+        names = None
+    if (not isinstance(names, list) or not 0 < len(names) <= 256 or
+            any(not isinstance(n, str) or not n.isprintable() or n != n.strip() or
+                not 0 < len(n) <= 200 for n in names) or len(set(names)) != len(names)):
+        raise ValueError("Cannot safely display the Safari profile names.")
+    return names
+
+def suggest(options, email, labels):
+    # Match whole names or delimited fields. Never select by substring.
+    fields = {name: {part.strip().casefold() for part in re.split(r"[|,()\[\]<>]|\s+[—–-]\s+|\s+", name)}
+              for name in options}
+    for hints in ({email.casefold()}, {email.split("@")[0].casefold()},
+                  {label.casefold() for label in labels}):
+        matches = [name for name in options if fields[name] & hints]
+        if matches:
+            return matches[0] if len(matches) == 1 else None
+    return None
+
+def pick_window(email, labels):
+    try:
+        options = safari_menu()
+        suggested = suggest(options, email, labels)
+        show = not suggested
+        while True:
+            if show:
+                for i, name in enumerate(options, 1):
+                    print(f"  {i:>2}  {name}")
+                show = False
+            if suggested:
+                print(f"Suggested Safari profile  {suggested}")
+            choice = input(("Return to open suggestion · " if suggested else "") +
+                           "number or l list · m choose manually · s skip · q stop  ").strip().lower()
+            if choice in ("m", "s", "q"):
+                return choice
+            if choice == "l":
+                show = True
+                continue
+            if suggested and choice in ("", "y", "yes"):
+                selected = suggested
+            elif choice.isascii() and choice.isdigit() and len(choice) <= 3 and 1 <= int(choice) <= len(options):
+                selected = options[int(choice) - 1]
+            else:
+                print("Select a listed profile or press m to switch windows yourself.")
+                continue
+            safari_menu(selected)
+            print(f"✓ Opened Safari profile  {selected}")
+            return "opened"
+    except ValueError as error:
+        print(f"{error} Switch profiles yourself or use switch auth --manual.")
+        return "m"
+
 def main():
+    print("Google sign-in    Your active account and project will stay selected.", flush=True)
     available = stored()
+    hints = None
+    if args.safari and args.check:
+        try:
+            hints = safari_menu()
+        except ValueError as error:
+            print(error)
     pending = []
     ready = 0
-    print("Google sign-in    Your active account and project will stay selected.", flush=True)
     for email, names in accounts.values():
         label = ", ".join(names)
         outcome = state(email, available)
         print(f"  {outcome:12}  {label}  ·  {email}", flush=True)
+        if hints:
+            print("    Safari suggestion  " + (suggest(hints, email, names) or "choose from the list at sign-in"))
         if outcome == "ready" and not args.force:
             ready += 1
         elif outcome != "unverified" or args.force:
-            pending.append((label, email))
+            pending.append((names, email))
         else:
             print("  Could not verify this account. Check gcloud and your network before retrying.")
     if pending and not args.check and not (sys.stdin.isatty() and sys.stdout.isatty()):
         print("Run switch auth in an interactive terminal to sign in.")
     elif not args.check:
-        for index, (label, email) in enumerate(pending, 1):
+        for index, (names, email) in enumerate(pending, 1):
+            label = ", ".join(names)
             print(f"\n[{index}/{len(pending)}]  {label}  ·  {email}")
-            print("Bring the Safari profile for this email to the front, then return to Terminal.")
+            if args.safari:
+                choice = pick_window(email, names)
+                if choice == "s":
+                    continue
+                if choice == "q":
+                    break
+            print("Check the Safari profile for this email, then return to Terminal.")
             if args.manual:
-                print("Open the link from gcloud in that profile and complete the flow in this terminal.")
+                print("Paste the link from gcloud into your chosen window and complete the flow here.")
+            else:
+                print("Google will open in your default browser. Use --manual if links open elsewhere.")
             while True:
-                answer = input("Press Return or y when ready   [s skip · q stop]  ").strip().lower()
+                answer = input("Press Return or y when ready   [p Safari profiles · s skip · q stop]  ").strip().lower()
+                if answer == "p":
+                    answer = pick_window(email, names)
                 if answer in ("", "y", "yes", "s", "skip", "q", "quit"):
                     break
             if answer in ("q", "quit"):
@@ -205,7 +371,7 @@ try:
 except (EOFError, KeyboardInterrupt):
     sys.exit("Stopped. Run switch auth again to check the remaining accounts.")
 PY
-)" "$@"
+    python3 -I -c "$program" "$@"
 }
 
 # Enhanced for flexible yes/no input
@@ -653,12 +819,17 @@ execute_shortcut() {
         return
     fi
 
-    # Execute the shortcut script
-    if [[ -x "$SHORTCUT_DIR/$shortcut_name" ]]; then
-        "$SHORTCUT_DIR/$shortcut_name"
+    # A failed account or project selection must stop the profile-first login.
+    if [[ "$shortcut_name" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ &&
+          -f "$SHORTCUT_DIR/$shortcut_name" && -x "$SHORTCUT_DIR/$shortcut_name" &&
+          ! -L "$SHORTCUT_DIR/$shortcut_name" ]]; then
+        /bin/bash -e "$SHORTCUT_DIR/$shortcut_name" || {
+            echo "Profile selection failed. Check gcloud and run switch auth. Use switch ssh NAME for SSH only." >&2
+            return 1
+        }
 
         # Create/Update the symbolic link for the current shortcut
-        ln -sf "$SHORTCUT_DIR/$shortcut_name" "$SHORTCUT_DIR/current"
+        ln -sfn "$SHORTCUT_DIR/$shortcut_name" "$SHORTCUT_DIR/current" || return 1
 
         # Extract and print the description
         local description=$(grep "^$shortcut_name:" "$CONFIG_FILE" | cut -d ':' -f 4)
@@ -666,7 +837,8 @@ execute_shortcut() {
             echo "Your setup is: $description"
         fi
     else
-        echo "Shortcut '$shortcut_name' does not exist or is not executable."
+        echo "Choose an existing executable shortcut with switch info." >&2
+        return 1
     fi
 }
 
@@ -792,7 +964,7 @@ case "$1" in
                 echo "Shortcut '$shortcut_name' does not exist."
                 exit 1
             fi
-            execute_shortcut "$shortcut_name"
+            execute_shortcut "$shortcut_name" || exit 1
             manage_ssh execute "$shortcut_name"
         else
             execute_shortcut "$1"
