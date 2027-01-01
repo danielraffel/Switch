@@ -5,6 +5,12 @@ Switch is a macOS bash script that simplifies the management of multiple Google 
 ## Supported Platform
 - macOS
 
+## Rotating SSH keys
+
+[Switch Fleet](FLEET.md) checks which key a server accepted, tests recovery
+from 1Password or Apple Keychain, and keeps earlier logins working. It runs
+on each computer that owns a key and can be used without a Google account.
+
 ## Pre-requisites
 1. Before creating a profile auth the google account you want to switch to in the [Google CLI](https://cloud.google.com/sdk/gcloud#download_and_install_the)
 ```

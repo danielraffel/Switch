@@ -1,0 +1,1109 @@
+#!/usr/bin/env -S python3 -I
+"""Rotate SSH login keys on the computer that owns them. No retirement operation."""
+import argparse
+import base64
+import contextlib
+import ctypes
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import select
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+SSH = "/usr/bin/ssh"
+KEYGEN = "/usr/bin/ssh-keygen"
+HOME = Path.home()
+DOT = HOME / ".ssh"
+CONFIG = DOT / "config"
+ROOT = DOT / "switch-fleet"
+KEYS = ROOT / "keys"
+HISTORY = ROOT / "snapshots"
+STATE = ROOT / "inventory.json"
+START = b"# >>> switch-fleet >>>\n"
+END = b"# <<< switch-fleet <<<\n"
+NAME = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
+FP = r"SHA256:[A-Za-z0-9+/]{43}"
+HYBRID = "ssh-mldsa44-ed25519"
+P521 = "ecdsa-sha2-nistp521"
+EXCHANGE = {"mlkem768x25519-sha256", "sntrup761x25519-sha512", "sntrup761x25519-sha512@openssh.com"}
+GENERATION = r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}"
+DIGEST = r"[0-9a-f]{64}"
+IDENTITY = r"(?:~/|/)[a-zA-Z0-9._/+@-]+"
+VAULT_ID = r"[a-z0-9]{26}"
+OPTIONS = ("BatchMode=yes", "PreferredAuthentications=publickey", "IdentitiesOnly=yes",
+           "IdentityAgent=none", "ForwardAgent=no", "ControlMaster=no", "ControlPath=none",
+           "ClearAllForwardings=yes", "StrictHostKeyChecking=yes", "UpdateHostKeys=no",
+           "AddKeysToAgent=no", "PermitLocalCommand=no", "ConnectTimeout=15",
+           "ServerAliveInterval=8", "ServerAliveCountMax=2", "FingerprintHash=sha256",
+           "RemoteCommand=none", "VerifyHostKeyDNS=no", "ConnectionAttempts=1")
+
+
+class Hold(Exception):
+    """Safe text for the terminal. Never include external command output."""
+
+
+def need(ok, reason):
+    if not ok:
+        raise Hold(reason)
+
+
+def valid(name):
+    need(isinstance(name, str) and re.fullmatch(NAME, name), "Use a simple name or SSH alias.")
+    return name
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def encoded(obj):
+    return (json.dumps(obj, sort_keys=True, indent=2) + "\n").encode()
+
+
+def stamp():
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def owned(path, directory=False, private=True):
+    meta = path.lstat()
+    expected = stat.S_ISDIR(meta.st_mode) if directory else stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1
+    need(expected and meta.st_uid == os.getuid() and not meta.st_mode & (0o077 if private else 0o022),
+         "Check ownership, links and permissions of " + path.name)
+    return meta
+
+
+def read(path, private=True, limit=1048576):
+    info = owned(path, private=private)
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        need(os.path.samestat(info, os.fstat(stream.fileno())), "File changed during read.")
+        raw = stream.read(limit + 1)
+    need(len(raw) <= limit, "File exceeds the size limit.")
+    return raw
+
+
+def optional(path, private=True):
+    return read(path, private) if os.path.lexists(path) else None
+
+
+def update(path, content, before=None):
+    """Atomic replacement with a final byte comparison. New files are exclusive."""
+    need(len(content) <= 1048576, "File would exceed the size limit.")
+    owned(path.parent, directory=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
+        scratch = Path(temp.name)
+        try:
+            temp.write(content)
+            temp.flush()
+            os.fsync(temp.fileno())
+            if before is None:
+                os.link(scratch, path)
+            else:
+                need(read(path, path != CONFIG) == before, "Concurrent change. Review the saved snapshot.")
+                os.replace(scratch, path)
+        finally:
+            scratch.unlink(missing_ok=True)
+    need(read(path) == content, "File readback failed. Keep the previous snapshot.")
+    fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def retain(path, content):
+    if not os.path.lexists(path):
+        update(path, content)
+    need(read(path) == content, "A different snapshot already exists.")
+
+
+def run(args, data=b"", env=None, timeout=55, reason="Command failed."):
+    try:
+        p = subprocess.run(args, input=data, env=env, timeout=timeout, capture_output=True)
+    except (OSError, subprocess.SubprocessError):
+        raise Hold(reason) from None
+    need(p.returncode == 0, reason)
+    return p.stdout
+
+
+def fingerprint(public):
+    fields = public.split()
+    need(len(fields) >= 2, "Missing public key.")
+    key = base64.b64decode(fields[1], validate=True)
+    fp = "SHA256:" + base64.b64encode(hashlib.sha256(key).digest()).decode().rstrip("=")
+    checked = run([KEYGEN, "-E", "sha256", "-lf", "-"], (public + "\n").encode(),
+                  reason="OpenSSH rejected the public key.")
+    need(checked.split()[1].decode() == fp, "Public fingerprint mismatch.")
+    return fp
+
+
+def derive(path):
+    owned(path)
+    public = run([KEYGEN, "-y", "-P", "", "-f", str(path)], reason="Need a readable file-backed login key.")
+    return public.decode("ascii").strip()
+
+
+def generate(path, kind, comment):
+    """Resume the same file after an interruption. Never replace another key."""
+    pub = Path(str(path) + ".pub")
+    need(kind in (HYBRID, P521), "Unsupported key type.")
+    if not os.path.lexists(path):
+        need(not os.path.lexists(pub), "Orphaned public key. Resolve it before continuing.")
+        with tempfile.TemporaryDirectory(dir=KEYS) as d:
+            temp = Path(d) / "new"
+            flags = ["-t", "mldsa44-ed25519"] if kind == HYBRID else ["-t", "ecdsa", "-b", "521"]
+            run([KEYGEN, "-q", *flags, "-C", comment, "-N", "", "-f", str(temp)],
+                reason="Local OpenSSH cannot generate that algorithm.")
+            update(path, read(temp))
+    public = derive(path)
+    need(public.split()[0] == kind and public.split()[2:] == [comment], "Unexpected generation on disk.")
+    retain(pub, (public + "\n").encode())
+    return public, fingerprint(public)
+
+
+class Keychain:
+    """Use a Mac keychain directly. No password in argv or clipboard."""
+    def __init__(self, handle=None):
+        need(sys.platform == "darwin", "Apple Keychain requires macOS.")
+        self.lib = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
+        self.cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        self.handle = handle or ctypes.c_void_p()
+        self.owned = handle is None
+        need(self.lib.SecKeychainSetUserInteractionAllowed(False) == 0, "Cannot disable Keychain prompts.")
+        if self.owned:
+            need(self.lib.SecKeychainCopyDefault(ctypes.byref(self.handle)) == 0 and self.handle.value,
+                 "No accessible default keychain. Check your login keychain.")
+
+    def preflight(self):
+        status = ctypes.c_uint32()
+        need(self.lib.SecKeychainGetStatus(self.handle, ctypes.byref(status)) == 0
+             and status.value & 1 and status.value & 2 and status.value & 4,
+             "Unlock a readable, writable default keychain before starting.")
+
+    def close(self):
+        if self.owned and self.handle.value:
+            self.cf.CFRelease(self.handle)
+            self.handle = ctypes.c_void_p()
+
+    def save(self, entry, material, create):
+        label = entry["title"].encode()
+        service = b"Switch SSH recovery"
+        args = (self.handle, len(service), service, len(label), label)
+        def fetch():
+            length, ptr = ctypes.c_uint32(), ctypes.c_void_p()
+            status = self.lib.SecKeychainFindGenericPassword(
+                *args, ctypes.byref(length), ctypes.byref(ptr), None)
+            if status == -25300:
+                return None
+            need(status == 0, "Keychain read unavailable. Unlock the original keychain and retry.")
+            try:
+                need(0 < length.value <= 65536 and ptr.value, "Invalid Keychain value.")
+                return ctypes.string_at(ptr, length.value)
+            finally:
+                self.lib.SecKeychainItemFreeContent(None, ptr)
+        recovered = fetch()
+        if recovered is None and create:
+            need(self.lib.SecKeychainAddGenericPassword(*args, len(material), material, None) == 0,
+                 "Keychain write failed. No login changed.")
+            recovered = fetch()
+        need(recovered is not None, "Recovery entry missing from this keychain.")
+        return recovered
+
+
+class Vault:
+    """Only a service account scoped to a single selected vault is accepted."""
+    def __init__(self, vault):
+        need(re.fullmatch(VAULT_ID, vault), "Use a 1Password vault ID.")
+        self.vault = vault
+        self.cli = shutil.which("op")
+        need(self.cli and os.path.isabs(self.cli), "Install the 1Password CLI on this source.")
+        binary = Path(self.cli).resolve(strict=True)
+        meta = binary.stat()
+        need(stat.S_ISREG(meta.st_mode) and not meta.st_mode & 0o022 and meta.st_uid in (0, os.getuid()),
+             "Check the ownership and permissions of the 1Password CLI.")
+        self.cli = str(binary)
+        self.envs = {}
+        self.before_create = lambda: None
+
+    def close(self):
+        self.envs.clear()
+
+    def preflight(self):
+        self.env("READ")
+        self.env("WRITE")
+
+    def env(self, role):
+        if role not in self.envs:
+            filename = os.environ.get("SWITCH_FLEET_OP_" + role + "_FILE")
+            need(filename and os.path.isabs(filename), "Set SWITCH_FLEET_OP_" + role + "_FILE to an absolute path.")
+            path = Path(filename)
+            owned(path.parent, directory=True)
+            token = read(path, limit=16384).strip().decode("ascii")
+            need(re.fullmatch("ops_[a-zA-Z0-9_+/-]+=*", token), "Invalid service account file.")
+            need(all(token != other["OP_SERVICE_ACCOUNT_TOKEN"] for other in self.envs.values()),
+                 "Use separate read and write service accounts.")
+            env = dict(HOME=str(HOME), PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+                       OP_BIOMETRIC_UNLOCK_ENABLED="false", OP_CACHE="false", OP_SERVICE_ACCOUNT_TOKEN=token)
+            listed = json.loads(run([self.cli, "vault", "list", "--format=json"], env=env,
+                                    reason="Cannot verify 1Password service account scope."))
+            need(len(listed) == 1 and listed[0]["id"] == self.vault,
+                 "Service account must see only the selected vault.")
+            self.envs[role] = env
+        return self.envs[role]
+
+    def item(self, role, *args, payload=b""):
+        result = json.loads(run([self.cli, "item", *args, "--vault", self.vault, "--format=json"],
+                                payload, env=self.env(role), reason="1Password request failed. Check the same item before resuming."))
+        for value in result if isinstance(result, list) else [result]:
+            need(value["vault"]["id"] == self.vault, "Unexpected 1Password vault.")
+        return result
+
+    def save(self, entry, material, create):
+        def matching(role):
+            return [x for x in self.item(role, "list") if x["title"].casefold() == entry["title"].casefold()]
+        matches = matching("READ")
+        if not matches and create:
+            need(not matching("WRITE"), "Recovery item exists but the reader cannot see it.")
+            fields = [{"id": "notesPlain", "label": "notesPlain", "type": "STRING", "purpose": "NOTES",
+                       "value": "Restore to the original computer only. Preserve the final newline, "
+                                "set mode 0600 and compare the derived public fingerprint."},
+                      {"label": "File name", "type": "STRING", "value": Path(entry["file"]).name},
+                      {"label": "Fingerprint", "type": "STRING", "value": entry["fp"]},
+                      {"label": "Public key", "type": "STRING", "value": entry["public"]},
+                      {"label": "OpenSSH private key", "type": "CONCEALED", "value": material.decode("ascii")}]
+            data = dict(category="SECURE_NOTE", title=entry["title"], fields=fields, tags=["switch-fleet"])
+            self.before_create()
+            item = self.item("WRITE", "create", "-", payload=encoded(data))
+            need(item["title"] == entry["title"] and item["category"] == "SECURE_NOTE",
+                 "Unexpected recovery item. Inspect it before resuming.")
+            matches = matching("READ")
+            need(len(matches) == 1 and item["id"] == matches[0]["id"], "Cannot confirm newly created item.")
+        need(len(matches) == 1, "Expected one uniquely named recovery item.")
+        key = matches[0]["id"]
+        need(re.fullmatch(VAULT_ID, key) and entry.get("item", key) == key, "Recovery item ID changed.")
+        result = self.item("READ", "get", key, "--reveal")
+        need(result["id"] == key and result["title"] == entry["title"] and result["category"] == "SECURE_NOTE",
+             "Wrong recovery item.")
+        fields = {x["label"]: x for x in result["fields"]}
+        need(len(fields) == len(result["fields"]) and fields["Fingerprint"]["value"] == entry["fp"]
+             and fields["File name"]["value"] == Path(entry["file"]).name
+             and fields["Public key"]["value"] == entry["public"]
+             and fields["OpenSSH private key"]["type"] == "CONCEALED", "Recovery fields changed.")
+        entry["item"] = key
+        return fields["OpenSSH private key"]["value"].encode("ascii")
+
+
+def backup(entry, backend, create=False):
+    key = Path(entry["file"])
+    need(key.parent == KEYS and derive(key) == entry["public"] and fingerprint(entry["public"]) == entry["fp"],
+         "Local replacement differs from the plan.")
+    material = read(key, limit=65536)
+    recovered = backend.save(entry, material, create)
+    need(material == recovered, "Restored key bytes differ. Keep the current login.")
+    with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+        dest = Path(tmp) / "restore"
+        update(dest, recovered)
+        need(derive(dest) == entry["public"], "Restored key has the wrong public half.")
+
+
+def settings(alias, config=None):
+    args = ["-F", str(config)] if config else []
+    data = run([SSH, "-G", *args, valid(alias)], reason="OpenSSH could not resolve this alias.")
+    result = {}
+    for line in data.decode().splitlines():
+        key, _, value = line.partition(" ")
+        result.setdefault(key, []).append(value)
+    return result
+
+
+def address(options):
+    return [options[key][0] for key in ("hostname", "user", "port")] + [options.get("hostkeyalias", [""])[0]]
+
+
+def prove(log, required=None):
+    def single(pattern):
+        hits = re.findall(pattern, log, re.M)
+        need(len(hits) == 1, "Missing or ambiguous SSH evidence.")
+        return hits[0]
+    server = single(r"^debug1: Server host key: \S+ (" + FP + r")[ \t]*$")
+    key = single(r"^debug1: Server accepts key: [^\r\n]*? (" + FP + r")(?: [^\r\n]*)?$")
+    method = single(r'^Authenticated to [^\r\n]* using "([^"]+)"\.[ \t]*$')
+    kex = single(r"^debug1: kex: algorithm: ([a-zA-Z0-9@._+-]+)[ \t]*$")
+    need(method == "publickey", "Login did not use a public key.")
+    need(required is None or required == key, "The server accepted another key. Keeping the old preference.")
+    offered = re.findall(r"^debug1: [^\r\n]*?server-sig-algs=<([^>\r\n]+)>", log, re.M)
+    algorithms = set.intersection(*(set(s.split(",")) for s in offered)) if offered else set()
+    return dict(server=server, fp=key, exchange=kex, algorithms=sorted(algorithms & {HYBRID, P521}))
+
+
+def send_after_auth(args, diagnostics, token, key, peer, data):
+    """Wait for the exact writing connection's proof before sending any program."""
+    marker = (token + "\n").encode()
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        try:
+            end = time.monotonic() + 50
+            seen = b""
+            while len(seen) < len(marker):
+                remaining = end - time.monotonic()
+                need(remaining > 0 and select.select([proc.stdout], [], [], remaining)[0],
+                     "Timed out before enrollment. No enrollment request sent.")
+                part = os.read(proc.stdout.fileno(), len(marker) - len(seen))
+                need(part and marker.startswith(seen + part), "Unexpected greeting. No enrollment request sent.")
+                seen += part
+            actual = prove(read(diagnostics).decode(errors="replace").replace("\r", ""), key["fp"])
+            need(actual["server"] == peer["server"] and
+                 (not peer["hybrid_exchange"] or actual["exchange"] in EXCHANGE),
+                 "Writing connection changed. No enrollment request sent.")
+            out, err = proc.communicate(input=data, timeout=40)
+            return subprocess.CompletedProcess(args, proc.returncode, out, err)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
+def session(alias, command, key=None, config=None, extra=(), data=b"", authorize=None):
+    args = [SSH, "-T", "-v", *("-o" + option for option in OPTIONS)]
+    if config is not None:
+        args += ["-F", str(config)]
+    if key is not None:
+        need(fingerprint(derive(Path(key["file"]))) == key["fp"], "Local identity does not match the record.")
+        args += ["-i", key["file"]]
+    # Only OpenSSH writes the diagnostic file. A remote stderr line must
+    # never be mistaken for the client's proof of which key was accepted.
+    try:
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            diagnostics = Path(tmp) / "client.log"
+            args += ["-E", str(diagnostics), *extra, valid(alias)]
+            if authorize is not None:
+                token = secrets.token_hex(16)
+                args.append("printf '%s\\n' " + token + " && python3 -I -")
+                result = send_after_auth(args, diagnostics, token, key, authorize, data)
+            else:
+                need(not data, "Enrollment requires an authenticated writing connection.")
+                if command:
+                    args.append(command)
+                result = subprocess.run(args, input=b"", capture_output=True, timeout=90)
+            log = read(diagnostics).decode(errors="replace").replace("\r", "")
+    except (OSError, subprocess.SubprocessError):
+        raise Hold(f"{alias} did not complete. Check access before resuming.") from None
+    for detail in ("Host key verification failed", "REMOTE HOST IDENTIFICATION HAS CHANGED", "Permission denied",
+                   "Connection refused", "Connection timed out", "Could not resolve hostname", "No route to host"):
+        if detail in log:
+            raise Hold(alias + " · " + detail + ". Verify the existing shortcut and trusted server key.")
+    return result.returncode, result.stdout, result.stderr, log
+
+
+def login(alias, peer=None, expected=None, force=False, config=None, github=None):
+    opts = settings(alias, config)
+    dest = address(opts)
+    if peer:
+        need(dest == peer["address"], f"{alias} account or destination changed.")
+        github = peer["github"]
+    marker = secrets.token_hex(16)
+    command = "printf '%s\\n' " + marker + " && id -un && hostname"
+    if github:
+        need(dest[1] == "git" and dest[0] in ("github.com", "ssh.github.com"), "Expected a GitHub SSH alias.")
+        command = None
+    rc, out, err, log = session(alias, command, expected if force else None, config)
+    if github:
+        greeting = f"Hi {valid(github)}! You've successfully authenticated, but GitHub does not provide shell access."
+        need(rc == 1 and not out and err.splitlines() == [greeting.encode()],
+             f"{alias} did not authenticate the expected GitHub account.")
+        account, host = github, dest[0]
+    else:
+        lines = out.decode("ascii").splitlines()
+        need(rc == 0 and len(lines) == 3 and lines[0] == marker and lines[1] == dest[1]
+             and re.fullmatch(r"[a-zA-Z0-9._-]{1,253}", lines[2]), f"{alias} could not prove the account and host.")
+        account, host = valid(lines[1]), lines[2]
+    proof = prove(log, expected["fp"] if expected else None)
+    if peer:
+        need((proof["server"], account, host) == (peer["server"], peer["account"], peer["host"]),
+             f"{alias} returned a different server or account.")
+        need(not peer["hybrid_exchange"] or proof["exchange"] in EXCHANGE, f"{alias} lost hybrid key exchange.")
+    return dict(proof, account=account, host=host, address=dest)
+
+
+def original_key(alias, observed):
+    matches = {}
+    for value in settings(alias).get("identityfile", []):
+        if not re.fullmatch(IDENTITY, value):
+            continue
+        path = Path(value).expanduser()
+        if HOME not in path.parents or ".." in path.parts or not path.is_file():
+            continue
+        try:
+            key = derive(path)
+            if fingerprint(key) == observed:
+                matches[str(path)] = dict(file=str(path), fp=observed, literal=value, kind=key.split()[0])
+        except (Hold, OSError):
+            continue
+    need(len(matches) == 1, f"{alias} needs one identifiable, unencrypted login file under your home.")
+    return next(iter(matches.values()))
+
+
+def discover(alias, github):
+    fact = login(alias, github=github)
+    original = original_key(alias, fact["fp"])
+    peer = dict(address=fact["address"], account=fact["account"], host=fact["host"],
+                server=fact["server"], github=github, original=original,
+                hybrid_exchange=fact["exchange"] in EXCHANGE)
+    login(alias, peer, original, force=True)
+    return peer
+
+
+def chain(group, peer):
+    return [*group["keys"], peer["original"]]
+
+
+def check(group, config=None):
+    """Fresh login using the alias, then a separate forced login per predecessor."""
+    rows = []
+    for alias, peer in group["hosts"].items():
+        active, *prior = chain(group, peer)
+        if group["keys"]:
+            opts = settings(alias, config)
+            need(Path(opts["identityfile"][0]).expanduser() == Path(active["file"])
+                 and opts.get("identitiesonly") == ["yes"] and opts.get("identityagent", ["none"]) == ["none"]
+                 and opts.get("stricthostkeychecking") in (["true"], ["yes"])
+                 and opts.get("forwardagent") == ["no"] and opts.get("updatehostkeys") in (["false"], ["no"]),
+                 f"{alias} configuration no longer prefers the saved key and host policy.")
+        default = login(alias, peer, active, config=config)
+        backups = [login(alias, peer, older, True, config)["fp"] for older in prior]
+        rows.append(dict(default, alias=alias, file=active["file"], kind=active["kind"], recovery=backups))
+    return rows
+
+
+def algorithm(group, rows):
+    local = set(run([SSH, "-Q", "key"], reason="Cannot query the OpenSSH client.").decode().splitlines())
+    advertised = set.intersection(*(set(row["algorithms"]) for row in rows))
+    if HYBRID in local & advertised and not any(p["github"] for p in group["hosts"].values()):
+        return HYBRID
+    need(all(row["kind"] != HYBRID for row in rows), "Refusing to downgrade an existing hybrid login.")
+    need(P521 in local, "This OpenSSH build cannot use P-521.")
+    return P521
+
+
+# Only an explicitly named, already-working, unrestricted login can authorize
+# an additional key. The remote helper receives public material and no secrets.
+APPEND = r"""
+import base64, fcntl, hashlib, os, pwd, socket, stat, sys
+from pathlib import Path
+
+def require(ok):
+    if not ok:
+        sys.exit(2)
+
+def fp(blob):
+    return "SHA256:" + base64.b64encode(hashlib.sha256(base64.b64decode(blob, validate=True)).digest()).decode().rstrip("=")
+
+user = pwd.getpwuid(os.getuid())
+require(user.pw_name == account and socket.gethostname() == host and os.getuid() != 0)
+folder = Path(user.pw_dir) / ".ssh"
+info = folder.lstat()
+require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077)
+path = folder / "authorized_keys"
+fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK)
+with os.fdopen(fd, "a+b") as stream:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    info = os.fstat(fd)
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid()
+            and not info.st_mode & 0o022 and 0 < info.st_size < 1048576)
+    stream.seek(0)
+    before = stream.read()
+    lines = [line.split() for line in before.splitlines() if line.strip() and not line.lstrip().startswith(b"#")]
+    original = prior.encode("ascii").split()[:2]
+    fresh = public.encode("ascii").split()[:2]
+    require(fp(original[1]) == prior_fp and fp(fresh[1]) == new_fp and prior_fp != new_fp)
+    require([row[:2] for row in lines if original[1] in row] == [original])
+    matches = [row[:2] for row in lines if fresh[1] in row]
+    require(matches in ([], [fresh]) and os.path.samestat(info, path.lstat()))
+    if not matches:
+        add = (b"" if before.endswith(b"\n") else b"\n") + public.encode("ascii") + b"\n"
+        require(os.fstat(fd).st_size == len(before))
+        require(os.write(fd, add) == len(add))
+        os.fsync(fd)
+        stream.seek(0)
+        require(stream.read() == before + add and os.path.samestat(info, path.lstat()))
+print(marker)
+"""
+
+
+def trusted_line(alias, peer):
+    opts = settings(alias)
+    host, _, port, label = address(opts)
+    name = label or (host if port == "22" else f"[{host}]:{port}")
+    for value in opts.get("userknownhostsfile", []):
+        for raw in shlex.split(value):
+            file = Path(raw).expanduser()
+            if not file.is_file():
+                continue
+            owned(file, private=False)
+            p = subprocess.run([KEYGEN, "-F", name, "-f", str(file)], capture_output=True,
+                               stdin=subprocess.DEVNULL, timeout=10)
+            for line in p.stdout.decode("ascii", errors="ignore").splitlines():
+                parts = line.split()
+                if len(parts) < 3 or parts[0].startswith(("#", "@")):
+                    continue
+                public = " ".join(parts[1:3])
+                if fingerprint(public) == peer["server"]:
+                    return ("switch-fleet-enrollment " + public + "\n").encode()
+    raise Hold(f"{alias} needs the verified exact server key in a user known_hosts file for automatic enrollment.")
+
+
+def enroll(alias, peer, old, entry):
+    """Constrain the writing connection to the server fingerprint recorded at add."""
+    marker = secrets.token_hex(16)
+    prior = derive(Path(old["file"]))
+    need(fingerprint(prior) == old["fp"], "Original key changed.")
+    fields = dict(account=peer["account"], host=peer["host"], prior=" ".join(prior.split()[:2]),
+                  prior_fp=old["fp"], public=entry["public"], new_fp=entry["fp"], marker=marker)
+    request = ("\n".join(k + "=" + repr(v) for k, v in fields.items()) + "\n" + APPEND).encode()
+    with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+        known = Path(tmp) / "known"
+        update(known, trusted_line(alias, peer))
+        opts = ("-oUserKnownHostsFile=" + str(known), "-oGlobalKnownHostsFile=/dev/null",
+                "-oKnownHostsCommand=none", "-oHostKeyAlias=switch-fleet-enrollment")
+        rc, out, _, log = session(alias, None, old, extra=opts, data=request, authorize=peer)
+    need(rc == 0 and out == (marker + "\n").encode(),
+         f"{alias} enrollment unconfirmed. Inspect the original grant and resume the same run.")
+    need(prove(log, old["fp"])["server"] == peer["server"], "Registration proof changed.")
+
+
+class Report:
+    def __init__(self, machine=False):
+        self.machine = machine
+        self.events = []
+
+    def say(self, phase, text, **evidence):
+        self.events.append(dict(phase=phase, message=text, **evidence))
+        if not self.machine:
+            print(f"{phase:>11}  {text}", flush=True)
+
+    def finish(self, result):
+        if self.machine:
+            print(json.dumps(dict(result=result, removal_authorized=False, events=self.events)))
+
+
+def display(report, name, rows):
+    for row in rows:
+        exchange = "hybrid exchange" if row["exchange"] in EXCHANGE else "classical exchange"
+        kind = "hybrid login" if row["kind"] == HYBRID else "conventional login"
+        report.say("VERIFIED", f"{name}   ssh {row['alias']}  →  {row['account']}@{row['host']}", proof=row)
+        report.say("accepted", f"{row['kind']}  {row['fp']}  ({kind})")
+        report.say("file", row["file"])
+        report.say("server", row["server"] + "  ·  " + row["exchange"] + "  (" + exchange + ")")
+        for fp in row["recovery"]:
+            report.say("recovery", "Verified separately  " + fp)
+
+
+def preferences(groups):
+    blocks = []
+    for group in groups.values():
+        if not group["keys"]:
+            continue
+        for name, peer in group["hosts"].items():
+            lines = ["Host " + valid(name)]
+            for entry in group["keys"]:
+                path = entry["file"]
+                need(Path(path).parent == KEYS and re.fullmatch(r"[A-Za-z0-9._/+@ -]+", path),
+                     "Unsupported managed path.")
+                lines.append('  IdentityFile "' + path + '"')
+            literal = peer["original"]["literal"]
+            need(re.fullmatch(IDENTITY, literal), "Invalid recovery path.")
+            lines.extend(["  IdentityFile " + literal, "  IdentitiesOnly yes", "  IdentityAgent none",
+                          "  StrictHostKeyChecking yes", "  UpdateHostKeys no", "  ForwardAgent no"])
+            blocks.append("\n".join(lines))
+    if not blocks:
+        return b""
+    return START + ("\n\n".join(sorted(blocks)) + "\n\nHost *\n").encode() + END
+
+
+def baseline(groups, raw):
+    expected = preferences(groups)
+    need(raw.startswith(expected) and not re.search(rb"(?m)^[ \t]*#[ \t]*(?:>>>|<<<)", raw[len(expected):]),
+         "Another manager or an edited preference block is present. No changes.")
+    return raw[len(expected):]
+
+
+def target(machine, name, generation):
+    need(re.fullmatch(GENERATION, generation), "Invalid rotation ID.")
+    tag = valid(machine) + "-" + valid(name) + "-" + generation
+    title = "Switch SSH • " + machine + " / " + name + " / " + generation
+    return tag, KEYS / ("id_" + tag), title
+
+
+def inventory(raw):
+    def unique(pairs):
+        result = dict(pairs)
+        need(len(result) == len(pairs), "Duplicate record in inventory.")
+        return result
+    need(raw, "Run switch-fleet init first.")
+    data = json.loads(raw, object_pairs_hook=unique)
+    need(data["schema"] == 1 and data["source"] == str(ROOT), "Wrong source inventory.")
+    valid(data["machine"])
+    need(data["provider"] in ("keychain", "vault"), "Unknown recovery provider.")
+    need((data["provider"] == "vault" and re.fullmatch(VAULT_ID, data["vault"])) or
+         (data["provider"] == "keychain" and data["vault"] is None), "Invalid recovery settings.")
+    names = set()
+    seen = set()
+    def managed(name, entry, generation=None):
+        need(entry["kind"] in (HYBRID, P521), "Unknown replacement key type.")
+        if generation and set(entry) == {"kind"}:
+            return
+        tag, path, title = target(data["machine"], name, generation or entry["generation"])
+        need(entry["generation"] == (generation or entry["generation"])
+             and entry["file"] == str(path) and entry["title"] == title, "Unexpected managed key path.")
+        need(re.fullmatch(re.escape(entry["kind"]) + r" [A-Za-z0-9+/]+=* " + re.escape(tag), entry["public"])
+             and re.fullmatch(FP, entry["fp"]) and entry["fp"] not in seen, "Invalid or reused managed key.")
+        seen.add(entry["fp"])
+        if not generation or entry.get("restored"):
+            need(entry["restored"] is True and (data["provider"] != "vault" or re.fullmatch(VAULT_ID, entry["item"])),
+                 "Missing restore evidence.")
+    for name, group in data["groups"].items():
+        valid(name)
+        need(group["hosts"] and group["mode"] in ("manual", "authorized-keys"), "Incomplete group.")
+        for entry in group["keys"]:
+            managed(name, entry)
+        for host, peer in group["hosts"].items():
+            need(valid(host).lower() not in names, "Overlapping SSH aliases.")
+            names.add(host.lower())
+            valid(peer["account"])
+            need(re.fullmatch(r"[a-zA-Z0-9._-]{1,253}", peer["host"])
+                 and len(peer["address"]) == 4 and isinstance(peer["hybrid_exchange"], bool),
+                 "Invalid account or destination.")
+            if peer["github"] is not None:
+                need(valid(peer["github"]) == peer["account"] and group["mode"] == "manual"
+                     and len(group["hosts"]) == 1, "GitHub requires manual registration.")
+            original = peer["original"]
+            path = Path(original["file"])
+            need(re.fullmatch(IDENTITY, original["literal"]) and path == Path(original["literal"]).expanduser()
+                 and HOME in path.parents and ".." not in path.parts
+                 and re.fullmatch(r"[a-zA-Z0-9._@+-]+", original["kind"]), "Invalid original key reference.")
+            need(re.fullmatch(FP, peer["server"]) and re.fullmatch(FP, peer["original"]["fp"]),
+                 "Invalid SSH fingerprint.")
+    pending = data["pending"]
+    if pending is not None:
+        need(re.fullmatch(GENERATION, pending["generation"]) and re.fullmatch(DIGEST, pending["before"])
+             and ("staged" not in pending or re.fullmatch(DIGEST, pending["staged"]))
+             and pending["entries"] and set(pending["entries"]) <= set(data["groups"]), "Invalid pending rotation.")
+        for name, entry in pending["entries"].items():
+            managed(name, entry, pending["generation"])
+    return data
+
+
+class Book:
+    def __init__(self, data, raw):
+        self.data = data
+        self.raw = raw
+
+    def save(self):
+        new = encoded(self.data)
+        inventory(new)
+        update(STATE, new, self.raw)
+        self.raw = new
+
+    def provider(self):
+        return Keychain() if self.data["provider"] == "keychain" else Vault(self.data["vault"])
+
+
+def add(book, args, report):
+    data = book.data
+    group = valid(args.name)
+    hosts = args.aliases
+    need(group not in data["groups"], "That group already exists.")
+    need(not args.github or (len(hosts) == 1 and not args.authorized_keys),
+         "GitHub uses one alias and manual public key registration.")
+    existing = {h.lower() for g in data["groups"].values() for h in g["hosts"]}
+    for alias in hosts:
+        need(valid(alias).lower() not in existing, "Choose a new alias. Each belongs to one group.")
+        existing.add(alias.lower())
+    raw = read(CONFIG, False)
+    baseline(data["groups"], raw)
+    group_data = dict(mode="authorized-keys" if args.authorized_keys else "manual", keys=[], hosts={})
+    for alias in hosts:
+        peer = discover(alias, args.github)
+        if args.authorized_keys:
+            need(peer["account"] != "root", "Use manual enrollment for privileged accounts.")
+            trusted_line(alias, peer)
+        group_data["hosts"][alias] = peer
+        report.say("CHECKED", f"ssh {alias}  →  {peer['account']}@{peer['host']}  ·  {peer['original']['fp']}")
+    need(read(CONFIG, False) == raw, "Configuration changed during discovery.")
+    data["groups"][group] = group_data
+    book.save()
+    report.say("LOCAL", f"Recorded {group}. New public keys will use {group_data['mode']} enrollment.")
+
+
+def selected(data, args):
+    groups = data["groups"]
+    need(groups, "Register an existing login with switch-fleet add first.")
+    if args.group:
+        need(set(args.group) <= set(groups), "Unknown group. Use switch-fleet status.")
+        return list(dict.fromkeys(args.group))
+    return sorted(groups)
+
+
+def preview(data, names, report):
+    plan = {}
+    for name in names:
+        group = data["groups"][name]
+        try:
+            rows = check(group)
+            display(report, name, rows)
+            kind = algorithm(group, rows)
+        except Hold as issue:
+            report.say("HOLD", f"{name}  ·  {issue}", group=name)
+            continue
+        plan[name] = kind
+        label = "hybrid signature" if kind == HYBRID else "conventional signature"
+        report.say("NEXT", f"{name}  ·  {kind} ({label})  ·  {group['mode']}", group=name, algorithm=kind)
+    report.say("SCOPE", f"{len(names)} group(s) on {data['machine']}  ·  backup in {data['provider']}.")
+    report.say("KEY FILE", "New login keys use mode 0600 and no passphrase. Older keys and server pins stay in place.")
+    need(len(plan) == len(names), "Resolve the held groups before applying. No rotation started.")
+    return plan
+
+
+def start(book, names, report):
+    data = book.data
+    raw = read(CONFIG, False)
+    baseline(data["groups"], raw)
+    plan = preview(data, names, report)
+    with contextlib.closing(book.provider()) as backend:
+        backend.preflight()
+    need(read(CONFIG, False) == raw, "Configuration changed during checks.")
+    generation = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + secrets.token_hex(6)
+    retain(HISTORY / ("config-" + sha(raw)), raw)
+    retain(HISTORY / ("inventory-" + sha(book.raw)), book.raw)
+    data["pending"] = dict(generation=generation, before=sha(raw), entries={n: dict(kind=k) for n, k in plan.items()})
+    book.save()
+
+
+def prepare(book, entry, name, backend, report):
+    data = book.data
+    generation = data["pending"]["generation"]
+    tag, key, title = target(data["machine"], name, generation)
+    if "fp" in entry:
+        need(key == Path(entry["file"]) and key.is_file(), "Pending key missing. Recover the same generation.")
+    public, fp = generate(key, entry["kind"], tag)
+    need(entry.get("fp", fp) == fp and entry.get("title", title) == title, "Pending key changed.")
+    used = {t["fp"] for g in data["groups"].values() for p in g["hosts"].values() for t in chain(g, p)}
+    used |= {e.get("fp") for n, e in data["pending"]["entries"].items() if n != name}
+    need(fp not in used, "Refusing to reuse a login identity.")
+    entry.update(title=title, file=str(key), fp=fp, public=public, generation=generation)
+    book.save()
+    # A lost write response is reconciled by reading the same title. Never
+    # submit another create if the first one may have reached the provider.
+    def mark_sent():
+        entry["submitted"] = True
+        book.save()
+    if isinstance(backend, Vault):
+        backend.before_create = mark_sent
+    backup(entry, backend, create=not entry.get("submitted") and not entry.get("restored"))
+    entry["restored"] = True
+    book.save()
+    report.say("RESTORED", f"{name}  ·  bytes and derived public key matched  {fp}", fingerprint=fp)
+
+
+def refreshed(groups, pending):
+    import copy
+    new = copy.deepcopy(groups)
+    for name, entry in pending["entries"].items():
+        need(entry.get("restored") is True, "A verified backup is required.")
+        new[name]["keys"].insert(0, entry)
+    return new
+
+
+def proof_set(groups, names, report, config=None):
+    for name in names:
+        rows = check(groups[name], config)
+        if report:
+            display(report, name, rows)
+
+
+def finish(book, report):
+    data = book.data
+    pending = data["pending"]
+    need(pending, "No pending rotation. Use status.")
+    groups, entries = data["groups"], pending["entries"]
+    need(entries and set(entries) <= set(groups), "Incomplete rotation.")
+    old = read(HISTORY / ("config-" + pending["before"]))
+    need(sha(old) == pending["before"], "Snapshot changed.")
+    raw = read(CONFIG, False)
+    previous = baseline(groups, old)
+    staged = pending.get("staged")
+    need(raw == old or (staged and sha(raw) == staged), "SSH config changed. Preserve both versions and reconcile.")
+    if raw == old:
+        proof_set(groups, entries, None)
+    with contextlib.closing(book.provider()) as backend:
+        for name, entry in entries.items():
+            prepare(book, entry, name, backend, report)
+    need(read(CONFIG, False) == raw, "SSH config changed during backup.")
+    if raw == old:
+        waiting = []
+        for name, entry in entries.items():
+            group = groups[name]
+            for alias, peer in group["hosts"].items():
+                old_key = chain(group, peer)[0]
+                login(alias, peer, old_key)
+                if group["mode"] == "authorized-keys":
+                    enroll(alias, peer, old_key, entry)
+                    report.say("ENROLLED", f"{alias}  ·  public key verified in authorized_keys. Older entries retained.")
+                try:
+                    login(alias, peer, entry, force=True)
+                except Hold as error:
+                    if group["mode"] != "manual":
+                        raise
+                    waiting.append(alias)
+                    report.say("PENDING", f"{alias}  ·  {error}")
+                    report.say("PUBLIC", entry["file"] + ".pub", alias=alias, fingerprint=entry["fp"],
+                               public_file=entry["file"] + ".pub")
+                    if peer["github"]:
+                        report.say("GITHUB", f"Add an Authentication Key for {peer['github']} at https://github.com/settings/ssh/new")
+                else:
+                    report.say("CANDIDATE", f"{alias} accepted {entry['fp']}")
+        need(not waiting, "Confirm public key registration for " + ", ".join(waiting) +
+             ". Use only the .pub file, then run switch-fleet resume --apply.")
+    new = refreshed(groups, pending)
+    proposed = preferences(new) + previous
+    need(not staged or sha(proposed) == staged, "Staged settings changed. Inspect the saved snapshot.")
+    # Stage the whole config in .ssh so ordinary Includes still work. Test
+    # affected and other registered aliases before committing a preference.
+    if raw == old:
+        with tempfile.TemporaryDirectory(dir=DOT) as temp:
+            candidate = Path(temp) / "config"
+            update(candidate, proposed)
+            proof_set(new, new, None, candidate)
+        pending["staged"] = sha(proposed)
+        book.save()
+    else:
+        need(raw == proposed, "An interrupted write differs from the plan.")
+    try:
+        if raw == old:
+            update(CONFIG, proposed, old)
+        proof_set(new, new, report)
+        need(read(CONFIG, False) == proposed, "SSH settings changed during final verification.")
+        retain(HISTORY / ("config-" + sha(proposed)), proposed)
+    except BaseException:
+        if optional(CONFIG, False) == proposed:
+            update(CONFIG, old, proposed)
+            report.say("ROLLED BACK", "Restored previous SSH settings. All keys and server grants remain available.")
+            proof_set(groups, entries, None)
+        raise
+    data.update(groups=new, pending=None, last_verified=stamp())
+    book.save()
+    retain(HISTORY / ("inventory-" + sha(book.raw)), book.raw)
+    report.say("COMPLETE", f"{len(entries)} group(s) now prefer the new keys. All recovery logins verified.")
+
+
+def arguments(argv):
+    parser = argparse.ArgumentParser(
+        prog="switch-fleet", allow_abbrev=False,
+        description="Check named SSH logins and rotate keys on this computer. No key removal.",
+        epilog="Start with init, add and plan. Only rotate --apply and resume --apply enroll keys.")
+    parser.add_argument("--json", action="store_true", help="emit structured results without private keys")
+    commands = parser.add_subparsers(dest="action", required=True)
+
+    def command(name, help_text):
+        sub = commands.add_parser(name, help=help_text, description=help_text, allow_abbrev=False)
+        sub.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                         help="emit structured results without private keys")
+        return sub
+
+    init = command("init", "Set up this source. Creates local inventory only.")
+    init.add_argument("machine", metavar="MACHINE", help="unique name for this computer")
+    choice = init.add_mutually_exclusive_group(required=True)
+    choice.add_argument("--keychain", action="store_true", help="use the default local macOS keychain")
+    choice.add_argument("--vault", metavar="ID", help="use one dedicated 1Password vault")
+    register = command("add", "Verify existing, trusted SSH aliases and remember them as one rotation group.")
+    register.add_argument("name", metavar="GROUP")
+    register.add_argument("aliases", metavar="ALIAS", nargs="+", help="working SSH alias, without ssh or user@")
+    mode = register.add_mutually_exclusive_group()
+    mode.add_argument("--github", metavar="LOGIN", help="verify the GitHub greeting, register new public keys by hand")
+    mode.add_argument("--authorized-keys", action="store_true",
+                      help="allow a future apply to append a public key on plain, non-root POSIX accounts")
+    command("status", "List saved groups and any unfinished work. Does not connect.")
+    for action, text in (
+        ("plan", "Simulate a rotation. Test live SSH and show the next key type. No writes."),
+        ("verify", "Show which key logged in and test every retained predecessor."),
+        ("backup-check", "Restore and compare each replacement in a private temporary directory."),
+        ("rotate", "Preview by default. Add --apply to generate, back up, enroll and prefer new keys."),
+        ("resume", "Show the interrupted rotation. Add --apply to continue the same generation."),
+    ):
+        sub = command(action, text)
+        if action != "resume":
+            scope = sub.add_mutually_exclusive_group(required=True)
+            scope.add_argument("--group", action="append", metavar="GROUP", help="select a group, repeat for several")
+            scope.add_argument("--all", action="store_true", help="all registered groups on this computer")
+        if action in ("rotate", "resume"):
+            sub.add_argument("--apply", action="store_true", help="allow key, backup, enrollment and SSH config writes")
+    return parser.parse_args(argv)
+
+
+def initialize(args, report):
+    valid(args.machine)
+    need(args.keychain and sys.platform == "darwin" or args.vault and re.fullmatch(VAULT_ID, args.vault),
+         "Choose the macOS keychain or a dedicated 1Password vault ID.")
+    need(not os.path.lexists(STATE), "Already initialized. Use switch-fleet status.")
+    baseline({}, read(CONFIG, False))
+    for folder in (ROOT, KEYS, HISTORY):
+        folder.mkdir(mode=0o700, exist_ok=True)
+        owned(folder, directory=True)
+    need(not any(KEYS.iterdir()) and not any(HISTORY.iterdir()), "Found previous keys or snapshots. Recover their inventory.")
+    data = dict(schema=1, machine=args.machine, source=str(ROOT), groups={},
+                provider="keychain" if args.keychain else "vault", vault=args.vault, pending=None)
+    Book(data, None).save()
+    report.say("LOCAL", f"Initialized {args.machine}. Add an existing login with switch-fleet add GROUP ALIAS.")
+
+
+def status(data, report):
+    report.say("SAVED", f"{data['machine']}  ·  {data['provider']}  ·  {len(data['groups'])} group(s). No login attempted.",
+               source=data["machine"], provider=data["provider"], last_verified=data.get("last_verified"))
+    for name, group in sorted(data["groups"].items()):
+        for alias, peer in group["hosts"].items():
+            active, *prior = chain(group, peer)
+            report.say("RECORDED", f"{name}  ·  ssh {alias}  ·  {active['kind']}  {active['fp']}  ·  "
+                       f"{len(prior)} previous  ·  {group['mode']}", group=name, alias=alias,
+                       fingerprint=active["fp"], previous=len(prior), mode=group["mode"])
+    pending = data["pending"]
+    if not pending:
+        report.say("NEXT", "Use switch-fleet plan --all." if data["groups"] else "Use switch-fleet add GROUP ALIAS.")
+        return True
+    report.say("UNFINISHED", pending["generation"] + "  ·  earlier keys retained", generation=pending["generation"])
+    for name, entry in pending["entries"].items():
+        step = ("backup verified" if entry.get("restored") else
+                "check provider for existing item" if entry.get("submitted") else
+                "backup unverified" if entry.get("fp") else "generation pending")
+        report.say("PENDING", f"{name}  ·  {step}", group=name, step=step)
+        if entry.get("restored") and data["groups"][name]["mode"] == "manual":
+            report.say("PUBLIC", entry["file"] + ".pub", fingerprint=entry["fp"], public_file=entry["file"] + ".pub")
+    report.say("NEXT", "Check the hold, then run switch-fleet resume --apply. No second rotation is needed.")
+    return False
+
+
+def audit(data, names, report, restore):
+    ok = True
+    pending = data["pending"]
+    with contextlib.ExitStack() as stack:
+        backend = None
+        for name in names:
+            group = data["groups"][name]
+            if restore:
+                entries = list(group["keys"])
+                if pending and name in pending["entries"]:
+                    entries.insert(0, pending["entries"][name])
+                if not entries:
+                    ok = False
+                    report.say("UNMANAGED", f"{name} has only its original login. No replacement backup to verify.")
+                for entry in entries:
+                    try:
+                        need("fp" in entry, "Pending key has no backup yet.")
+                        if backend is None:
+                            backend = stack.enter_context(contextlib.closing(Book(data, None).provider()))
+                        backup(entry, backend)
+                        report.say("RESTORED", f"{name}  ·  {entry['fp']}  ·  bytes and derived key matched.",
+                                   group=name, fingerprint=entry["fp"])
+                    except Hold as issue:
+                        ok = False
+                        report.say("HOLD", f"{name}  ·  {entry.get('fp', 'pending')}  ·  {issue}")
+                    except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError):
+                        ok = False
+                        report.say("HOLD", f"{name}  ·  {entry.get('fp', 'pending')}  ·  Check the local file and backup fields.")
+            else:
+                for alias, peer in group["hosts"].items():
+                    try:
+                        display(report, name, check(dict(group, hosts={alias: peer})))
+                    except Hold as issue:
+                        ok = False
+                        report.say("HOLD", f"{name}  ·  {alias}  ·  {issue}")
+                    except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError):
+                        ok = False
+                        report.say("HOLD", f"{name}  ·  {alias}  ·  Check the local identity and SSH settings.")
+    if pending:
+        report.say("UNFINISHED", "A rotation is still open. Inspect switch-fleet status.")
+    return ok and not pending
+
+
+def dispatch(args, report):
+    owned(DOT, directory=True)
+    if args.action == "init":
+        initialize(args, report)
+        return True
+    need(os.path.lexists(ROOT), "Run switch-fleet init first.")
+    for directory in (ROOT, KEYS, HISTORY):
+        owned(directory, directory=True)
+    raw = optional(STATE)
+    data = inventory(raw)
+    book = Book(data, raw)
+    if args.action == "status":
+        return status(data, report)
+    if args.action == "resume":
+        need(data["pending"], "No pending rotation. Use switch-fleet status.")
+        if not args.apply:
+            return status(data, report)
+        report.say("APPLY", "Resuming the original generation. No key or grant will be removed.")
+        finish(book, report)
+        return True
+    if args.action in ("verify", "backup-check"):
+        if args.action == "verify" and not data["pending"]:
+            baseline(data["groups"], read(CONFIG, False))
+        return audit(data, selected(data, args), report, args.action == "backup-check")
+    need(not data["pending"], "Finish the current generation first. Use switch-fleet status.")
+    if args.action == "add":
+        add(book, args, report)
+        return True
+    names = selected(data, args)
+    if args.action == "rotate" and args.apply:
+        report.say("APPLY", "Live rotation requested. Every retained key and server grant stays in place.")
+        start(book, names, report)
+        finish(book, report)
+    else:
+        report.say("SIMULATION", "Fresh SSH checks only. No keys, backups, grants or preferences will change.")
+        baseline(data["groups"], read(CONFIG, False))
+        preview(data, names, report)
+        report.say("NEXT", "Review the scope and backup provider before using rotate with --apply.")
+    return True
+
+
+def main(argv=None):
+    os.umask(0o077)
+    args = arguments(argv)
+    report = Report(args.json)
+    ok = False
+    try:
+        need(os.geteuid() == os.getuid() != 0, "Run as the owner of these logins, without sudo.")
+        need(DOT.is_dir(), "Set up a working SSH alias and trusted host key first.")
+        owned(DOT, directory=True)
+        lock = os.open(DOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            mode = fcntl.LOCK_EX if args.action in ("init", "add") or getattr(args, "apply", False) else fcntl.LOCK_SH
+            try:
+                fcntl.flock(lock, mode | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Hold("Another operation is in progress on this computer.") from None
+            ok = dispatch(args, report)
+        finally:
+            os.close(lock)
+    except Hold as issue:
+        report.say("HOLD", str(issue))
+    except KeyboardInterrupt:
+        report.say("STOPPED", "Interrupted. Inspect switch-fleet status before continuing.")
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError, IndexError):
+        report.say("HOLD", "Could not validate a local file or a service response. Check ownership and saved settings.")
+    if not ok and getattr(args, "apply", False):
+        report.say("NEXT", "Keep recovery logins open. Run switch-fleet status before retrying.")
+    report.say("RETAINED", "No key or grant removed. No retirement authorized.")
+    report.finish("ok" if ok else "hold")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
