@@ -63,6 +63,29 @@ grep -qx 'demo:ssh restored' "$f" || fail missing
 test ! -e "$HOME/.switch_config" || fail "SSH changed account config"
 printf 'demo:person@example.invalid:example:Example\n' > "$HOME/.switch_config"
 s info | grep -q '^\* demo' || fail 'missing relative current marker'
+for flag in help --help -h; do
+    s "$flag" > "$HOME/help"
+    grep -q 'switch NAME ssh' "$HOME/help" && grep -q 'switch ssh NAME' "$HOME/help" &&
+        grep -q 'switch auth --manual' "$HOME/help" || fail help
+done
+cat > "$HOME/.switch_shortcuts/demo" <<'EOF'
+#!/bin/bash
+echo selected > "$HOME/selected"
+EOF
+chmod 700 "$HOME/.switch_shortcuts/demo"
+PATH="$PATH:$HOME/.switch_shortcuts" s demo ssh
+test -f "$HOME/selected" || fail 'profile-first form did not activate'
+grep -qx '<restored>' "$HOME/called" || fail 'profile-first form changed SSH alias'
+mv "$HOME/selected" "$HOME/previous-selection"
+s ssh demo
+test ! -e "$HOME/selected" || fail 'direct connection activated a profile'
+grep -qx '<restored>' "$HOME/called" || fail 'direct form changed SSH alias'
+cp "$root/switch.sh" "$HOME/bin/switch"
+chmod 700 "$HOME/bin/switch"
+if "$HOME/bin/switch" fleet --help 2>/dev/null; then fail 'missing companion accepted'; fi
+printf '#!/bin/bash\nprintf "%%s\\n" "$@"\n' > "$HOME/bin/switch-fleet"
+chmod 700 "$HOME/bin/switch-fleet"
+test "$("$HOME/bin/switch" fleet plan --all)" = "$(printf 'plan\n--all')" || fail 'fleet arguments'
 ln -sfn "$HOME/.switch_shortcuts/demo" "$HOME/.switch_shortcuts/current"
 s export "$HOME/demo" >/dev/null
 test "$(stat -f '%Lp' "$HOME/demo.tar.gz")" = 600 || fail "archive permissions"

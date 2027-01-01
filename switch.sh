@@ -26,29 +26,186 @@ add_to_path() {
 # Reading, connecting and checking an archive must not initialize an account
 # or append to the user's shell profiles.
 case "${1:-}" in
-    ssh|info|help|import|export) ;;
+    ssh|auth|fleet|info|help|-h|--help|import|export) ;;
     *)
         (umask 077; mkdir -p "$SHORTCUT_DIR" && touch "$CONFIG_FILE" "$SSH_CONFIG_FILE") || exit 1
         add_to_path ;;
 esac
 
-# Function to display help
 display_help() {
-    echo "Switch - Quickly Change Google Cloud Configurations"
-    echo "Usage:"
-    echo "  switch create [name] - Create a new shortcut"
-    echo "  switch update [name] - Update an existing shortcut"
-    echo "  switch remove [name] - Remove an existing shortcut"
-    echo "  switch info - Display information about all shortcuts"
-    echo "  switch [name] - Activate the specified shortcut"
-    echo "  switch add [SSH command] - Add an SSH command to the current active shortcut"
-    echo "  switch remove - Remove the SSH command from the current active shortcut"
-    echo "  switch ssh [shortcut] [-- command ...] - Connect using the saved SSH route"
-    echo "  switch ssh set-alias SHORTCUT HOST - Use a Host entry from your SSH config"
-    echo "  switch ssh cmd - Show the SSH command for the current shortcut"
-    echo "  switch ssh cmd [shortcut] - Show the SSH command for the specified shortcut"
-    echo "  switch keygen - Remove the old host key for the current SSH command's IP address"
-    echo "  switch help - Display this help message"
+    cat <<'HELP'
+Switch · Google Cloud profiles and SSH
+
+  switch info                     List profiles and show the active one
+  switch NAME                     Select the Google account and project
+  switch NAME ssh                 Select that profile first, then connect
+  switch ssh NAME [-- COMMAND]    Connect without changing Google profiles
+  switch ssh                      Connect using the current shortcut
+  switch ssh cmd [NAME]           Show the stored SSH command
+
+  switch auth                     Check all logins and pause before each sign-in
+  switch auth NAME [NAME ...]     Check just these profiles
+  switch auth --check             Check only, without opening a browser
+  switch auth --manual NAME       Open the link yourself in the right Safari profile
+  switch auth --force NAME        Request a fresh sign-in for a named profile
+  switch fleet --help             Manage SSH keys with the optional switch-fleet tool
+
+  switch ssh set-alias NAME HOST  Use an alias from ~/.ssh/config
+  switch add SSH_COMMAND          Add SSH to the active profile
+  switch remove                   Remove SSH from the active profile
+  switch create NAME              Save a Google profile
+  switch update NAME              Edit a saved profile
+  switch export PATH              Back up profile and shortcut files
+  switch import ARCHIVE           Restore a trusted Switch backup
+
+Example for a shortcut paired with the SSH alias switch-work
+  switch work ssh       Select work and connect
+  switch ssh work       Connect directly
+  ssh switch-work       Use the same Host entry and key directly in OpenSSH
+
+Only the first form changes the active Google profile.
+HELP
+}
+
+# Pass the program via -c so gcloud and the ready prompt keep the terminal.
+auth_profiles() {
+    python3 -I -c "$(cat <<'PY'
+import argparse
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+
+parser = argparse.ArgumentParser(prog="switch auth", description="Check saved Google logins and repair one at a time.")
+parser.add_argument("profiles", nargs="*", metavar="NAME", help="defaults to all saved profiles")
+mode = parser.add_mutually_exclusive_group()
+mode.add_argument("--check", action="store_true", help="report only, never open a browser")
+mode.add_argument("--force", action="store_true", help="fresh sign-in for named profiles, even if valid")
+parser.add_argument("--manual", action="store_true", help="open the Google link in your chosen browser profile yourself")
+args = parser.parse_args()
+if args.force and not args.profiles:
+    parser.error("name the profile(s) to refresh with --force")
+if args.manual and args.check:
+    parser.error("--manual applies only to sign-in")
+cli = shutil.which("gcloud")
+if not cli:
+    parser.error("install the Google Cloud CLI and put gcloud on PATH")
+if any(os.environ.get("CLOUDSDK_AUTH_" + key) for key in (
+        "ACCESS_TOKEN", "ACCESS_TOKEN_FILE", "CREDENTIAL_FILE_OVERRIDE", "IMPERSONATE_SERVICE_ACCOUNT")):
+    parser.error("run without Google credential overrides to check individual accounts")
+
+profiles = {}
+try:
+    fd = os.open(Path.home() / ".switch_config", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, encoding="utf-8") as stream:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022
+                or st.st_nlink != 1 or st.st_size > 1048576):
+            parser.error("unsafe account file")
+        for i, line in enumerate(stream, 1):
+            if not line.strip():
+                continue
+            name, email, project, _ = line.rstrip("\n").split(":", 3)
+            if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name) or name in profiles
+                    or not re.fullmatch(r"[a-zA-Z0-9_+%][a-zA-Z0-9._+%-]*@[a-zA-Z0-9.-]+", email)
+                    or not project):
+                parser.error(f"invalid or duplicate profile on line {i}")
+            profiles[name] = email
+except (OSError, ValueError):
+    parser.error("cannot read saved profiles. Check ~/.switch_config")
+if not profiles:
+    parser.error("create a profile first with switch create NAME")
+accounts = {}
+for name in dict.fromkeys(args.profiles or profiles):
+    if name not in profiles:
+        parser.error("unknown profile. Use switch info to list profiles")
+    email = profiles[name]
+    accounts.setdefault(email.casefold(), (email, []))[1].append(name)
+
+env = dict(os.environ, CLOUDSDK_CORE_DISABLE_FILE_LOGGING="true", CLOUDSDK_CORE_LOG_HTTP="false",
+           CLOUDSDK_COMPONENT_MANAGER_DISABLE_UPDATE_CHECK="true")
+def stored():
+    try:
+        result = subprocess.run([cli, "auth", "list", "--format=value(account)", "--quiet"],
+                                env=env, capture_output=True, stdin=subprocess.DEVNULL, timeout=35, check=True)
+        return set(result.stdout.decode().casefold().splitlines())
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None
+
+def state(email, available):
+    if available is None:
+        return "unverified"
+    if email.casefold() not in available:
+        return "signed out"
+    # A locally listed account may have an expired or revoked refresh grant.
+    # Discard token output at the OS boundary. Never copy it into Switch.
+    try:
+        probe = subprocess.run([cli, "auth", "print-access-token", "--account=" + email, "--quiet"],
+                               env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.PIPE, timeout=35)
+    except (OSError, subprocess.SubprocessError):
+        return "unverified"
+    if probe.returncode == 0:
+        return "ready"
+    if any(hint in probe.stderr.lower() for hint in (
+            b"invalid_grant", b"invalid_rapt", b"reauthentication", b"reauth required",
+            b"credentials have been revoked", b"expired or revoked", b"no credentials available")):
+        return "stale"
+    return "unverified"
+
+def main():
+    available = stored()
+    pending = []
+    ready = 0
+    print("Google sign-in    Your active account and project will stay selected.", flush=True)
+    for email, names in accounts.values():
+        label = ", ".join(names)
+        outcome = state(email, available)
+        print(f"  {outcome:12}  {label}  ·  {email}", flush=True)
+        if outcome == "ready" and not args.force:
+            ready += 1
+        elif outcome != "unverified" or args.force:
+            pending.append((label, email))
+        else:
+            print("  Could not verify this account. Check gcloud and your network before retrying.")
+    if pending and not args.check and not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print("Run switch auth in an interactive terminal to sign in.")
+    elif not args.check:
+        for index, (label, email) in enumerate(pending, 1):
+            print(f"\n[{index}/{len(pending)}]  {label}  ·  {email}")
+            print("Bring the Safari profile for this email to the front, then return to Terminal.")
+            if args.manual:
+                print("Open the link from gcloud in that profile and complete the flow in this terminal.")
+            while True:
+                answer = input("Press Return or y when ready   [s skip · q stop]  ").strip().lower()
+                if answer in ("", "y", "yes", "s", "skip", "q", "quit"):
+                    break
+            if answer in ("q", "quit"):
+                break
+            if answer in ("s", "skip"):
+                continue
+            login = [cli, "auth", "login", email, "--no-activate", "--force"]
+            if args.manual:
+                login.append("--no-launch-browser")
+            if subprocess.call(login, env=env) != 0:
+                print(f"Sign-in did not complete for {label}.")
+            elif state(email, stored()) == "ready":
+                ready += 1
+                print(f"✓ Completed and verified  {label}  ·  {email}", flush=True)
+            else:
+                print(f"Could not confirm {email}. Check the account you selected.")
+    print(f"\nSummary    {ready}/{len(accounts)} accounts ready · {len(accounts)-ready} still need attention")
+    return int(ready != len(accounts))
+
+try:
+    sys.exit(main())
+except (EOFError, KeyboardInterrupt):
+    sys.exit("Stopped. Run switch auth again to check the remaining accounts.")
+PY
+)" "$@"
 }
 
 # Enhanced for flexible yes/no input
@@ -526,6 +683,19 @@ get_current_shortcut() {
 
 # Main logic
 case "$1" in
+    fleet)
+        shift
+        fleet_tool="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/switch-fleet"
+        if [[ ! -x "$fleet_tool" ]]; then
+            echo "Install the optional switch-fleet executable beside switch to use this command." >&2
+            exit 2
+        fi
+        exec "$fleet_tool" "$@"
+        ;;
+    auth)
+        shift
+        auth_profiles "$@"
+        ;;
     add)
         current_shortcut=$(get_current_shortcut)
         if [[ -z "$current_shortcut" ]]; then
@@ -583,7 +753,7 @@ case "$1" in
     info)
         display_info
         ;;
-    help)
+    help|-h|--help)
         display_help
         ;;
     keygen)

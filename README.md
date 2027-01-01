@@ -75,6 +75,34 @@ switch myShortcut
 This not only handles all the necessary commands but also provides a description of the projects running on that account, which can be updated anytime. It turns a multi-step gCloud process into a simple one-command action, ensuring you are always in the right account with the right configuration. **Given that I frequently don't touch some infra for months at a time this is very handy when I need to access resources at the command line.**
 
 ## How To Use Switch
+### Check or renew Google sign-ins
+
+Run `switch auth` to check each saved Google account once. Switch uses
+the Google Cloud CLI to check whether each account can still get an access
+token. Token output is discarded. A listed account can still need a fresh
+sign-in. A network error produces an unverified result and no automatic
+browser launch.
+
+For each stale or signed-out account, Switch shows the shortcut and email.
+Bring the matching Safari profile to the front. Return to Terminal and
+press Return or type `y`. Switch checks the account again when Google
+finishes. The next browser login waits for another confirmation. Type `s`
+to skip or `q` to stop. Rerunning skips accounts that already work.
+
+| Command | What it does |
+| --- | --- |
+| `switch auth --check` | Report only. No browser opens. |
+| `switch auth work studio` | Check just these saved shortcuts. |
+| `switch auth --manual` | Show the Google CLI link so you can open it in the correct browser profile yourself. Complete the flow in the same terminal. |
+| `switch auth --force work` | Request a fresh login even when the named account is still valid. |
+
+Google keeps the credentials on this computer. Switch passes `--no-activate`
+so your active account, project and current shortcut stay selected.
+Protect browser links and authorization codes. A successful check verifies
+the Google login. Verify project permissions and SSH access separately.
+Exit codes are 0 for all ready, 1 for incomplete and 2 for invalid input or
+missing tools. These commands require Python 3 and the Google Cloud CLI.
+
 ### Create a new shortcut
 This will allow you to create a custom shortcut associated with a Google Cloud account/project you want to switch to at the command line.
 ```
@@ -134,6 +162,11 @@ switch ssh set-alias myShortcut my-ssh-host
 switch ssh myShortcut -- true
 switch ssh myShortcut
 ```
+
+With this mapping, `switch myShortcut ssh` selects the Google account
+and project first. Both `switch ssh myShortcut` and `ssh my-ssh-host`
+connect without changing the active Google profile. All three use the same
+OpenSSH Host entry and key preference.
 
 The first login check returns the remote exit status. To test a specific key,
 also verify which fingerprint the server accepted. SSH may try more than one
